@@ -3,7 +3,7 @@
 
 Reads frames from a gz-transport image topic (no ROS in the path, lowest latency) and flight data
 from a MAVLink stream (MAVProxy forwards one to udp 14552 when sim.sh starts the viewer):
-flight mode, battery, heading tape, artificial horizon, stick positions (Betaflight-style
+flight mode, armed state, heading tape, artificial horizon, stick positions (Betaflight-style
 overlay, Mode 2), throttle, altitude and ground speed.
 
 Keys: q / Esc quit, f fullscreen, o OSD on/off, s screenshot (~/.fpvsim/screenshots).
@@ -72,12 +72,12 @@ class Telemetry(threading.Thread):
             t = msg.get_type()
             if t == "HEARTBEAT" and msg.type != mav.MAV_TYPE_GCS:
                 self.data["mode"] = self.mavutil.mode_string_v10(msg)
+                self.data["armed"] = bool(msg.base_mode & mav.MAV_MODE_FLAG_SAFETY_ARMED)
                 self.last_hb = time.time()
                 if len(self.rcmap_got) < 4 and time.time() - self.rcmap_asked > 10:
                     self.ask_rcmap(msg.get_srcSystem(), msg.get_srcComponent())
             elif t == "VFR_HUD":
                 self.data["speed"] = msg.groundspeed
-                self.data["throttle"] = msg.throttle
             elif t == "ATTITUDE":
                 self.att = (time.time(), msg.roll, msg.pitch, msg.yaw,
                             msg.rollspeed, msg.pitchspeed, msg.yawspeed)
@@ -88,8 +88,6 @@ class Telemetry(threading.Thread):
                 self.rcmap_got.add(msg.param_id)
             elif t == "GLOBAL_POSITION_INT":
                 self.data["alt"] = msg.relative_alt / 1000.0
-            elif t == "SYS_STATUS" and msg.voltage_battery != 65535:
-                self.data["volt"] = msg.voltage_battery / 1000.0
 
     def ask_rcmap(self, sysid, compid):
         """Ask which RC channel carries each stick (the user may remap channels in stage 4)."""
@@ -102,7 +100,23 @@ class Telemetry(threading.Thread):
         d["link"] = time.time() - self.last_hb < 3.0
         d["attitude"] = self.attitude_now()
         d["sticks"] = self.sticks()
+        d["rxloss"] = self.rx_loss()
+        d["throttle"] = self.throttle_stick()
         return d
+
+    def throttle_stick(self):
+        """Throttle stick position in percent, like Betaflight's OSD (not ArduPilot's output
+        thrust, which follows a mode-dependent curve)."""
+        n = self.rcmap.get("RCMAP_THROTTLE", 3)
+        if not self.rc or not 1 <= n <= len(self.rc) or self.rc[n - 1] in (0, 65535):
+            return None
+        return max(0.0, min(100.0, (self.rc[n - 1] - 1000) / 10.0))
+
+    def rx_loss(self):
+        """Throttle channel below ArduPilot's FS_THR_VALUE (975 us): the receiver (here
+        tools/rc_relay.py) reports no signal."""
+        n = self.rcmap.get("RCMAP_THROTTLE", 3)
+        return bool(self.rc) and 0 < self.rc[n - 1] < 975
 
     def attitude_now(self):
         """Roll, pitch, yaw (rad) now. Telemetry arrives at ~20 Hz and video at 60, so propagate
@@ -273,13 +287,16 @@ def draw_osd(img, tel, cam):
         draw_horizon(img, roll, pitch, *cam, k)
         draw_heading_tape(img, math.degrees(yaw) % 360.0, k)
     draw_sticks(img, d["sticks"], k)
+    if d["rxloss"]:
+        text(img, "RXLOSS", (w // 2, int(150 * k)), 1.2 * k, (0, 0, 255), "center")
     text(img, d.get("mode", "?"), (pad, top), sc)
-    if "volt" in d:
-        text(img, "%.1fV" % d["volt"], (w - pad, top), sc, anchor="right")
+    if "armed" in d:
+        text(img, "ARMED" if d["armed"] else "DISARMED", (w - pad, top), sc,
+             (40, 40, 255) if d["armed"] else WHITE, anchor="right")
     if "alt" in d:
         text(img, "ALT %.1fm" % d["alt"], (pad, bottom), sc)
-    if "throttle" in d:
-        text(img, "THR %d%%" % d["throttle"], (pad, bottom - int(44 * k)), sc)
+    if d["throttle"] is not None:
+        text(img, "THR %d%%" % round(d["throttle"]), (pad, bottom - int(44 * k)), sc)
     if "speed" in d:
         text(img, "%.0f km/h" % (d["speed"] * 3.6), (w - pad, bottom), sc, anchor="right")
 

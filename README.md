@@ -44,9 +44,9 @@ this is incremental and takes about a second when nothing changed.
 With `--view fpv` (the default for the FPV quad) Gazebo runs without its GUI and
 `tools/fpv_view.py` shows the drone's camera: 640x480 at 60 frames/s, ~110 deg horizontal FOV,
 tilted up 30 deg, with a Betaflight-style OSD from a MAVLink stream MAVProxy forwards to UDP
-14552: flight mode, battery, a scrolling heading tape, artificial horizon, stick positions (two
-boxes, Mode 2: throttle/yaw left, pitch/roll right; channels follow `RCMAP_*`), throttle,
-altitude and ground speed. The horizon line is projected through the camera model (FOV, 30 deg uptilt), so it
+14552: flight mode, armed state, a scrolling heading tape, artificial horizon, stick positions
+(two boxes, Mode 2: throttle/yaw left, pitch/roll right; channels follow `RCMAP_*`), throttle
+stick position, altitude, ground speed, and `RXLOSS` when the transmitter link is lost. The horizon line is projected through the camera model (FOV, 30 deg uptilt), so it
 lies on the real horizon in the video; if you change the camera in `models/fpv_quad/model.sdf`,
 pass `--cam-hfov`/`--cam-tilt` to `tools/fpv_view.py`. In this mode `sim.sh` raises MAVProxy's
 telemetry rate from 4 to 20 Hz so the horizon moves smoothly.
@@ -55,6 +55,37 @@ Keys in the FPV window: `f` fullscreen, `o` OSD on/off, `s` screenshot (`~/.fpvs
 `q`/`Esc` close the window (the simulation keeps running).
 
 ![FPV view with OSD](docs/img/stage3_fpv_view_osd.png)
+
+## Flying with a transmitter
+
+Tested with a RadioMaster TX12 (EdgeTX); any radio that works as a USB joystick will do.
+
+```
+radio --USB joystick--> tools/rc_bridge.py (Windows) --UDP :5510--> tools/rc_relay.py (WSL)
+      --UDP :5501--> ArduCopter SITL RC input
+```
+
+1. Plug the radio in and choose **USB Joystick (HID)**. The flown model needs the switches in
+   its mixer: `CH5` = SF (arm), `CH6` = SC (flight modes). The calibration tells you if not.
+2. Once, on Windows (needs `pip install pygame`):
+   `python tools\rc_bridge.py --calibrate`, then follow the prompts (sticks to the ends,
+   switch positions). The result goes to `%USERPROFILE%\.fpvsim\rc_bridge.json`.
+3. In WSL: `./scripts/sim.sh --wipe` (the FPV preset defaults to `--rc tx`).
+4. On Windows: `python tools\rc_bridge.py`. It finds the WSL IP address itself and shows the
+   channels it sends.
+
+| Channel | Control | |
+|---|---|---|
+| 1-4 | roll, pitch, throttle, yaw | Mode 2 sticks, 1000..2000 us |
+| 5 | SF | arm / disarm (`RC5_OPTION` 153); arming needs throttle down |
+| 6 | SC | STABILIZE / ALT_HOLD / ACRO, in the positions chosen during calibration |
+
+**Failsafe.** SITL keeps using the last RC packet forever, so `rc_relay.py` behaves like a
+receiver: when the bridge goes silent for 0.3 s (stopped, crashed, radio unplugged, laptop
+asleep) it sends throttle 950 us, ArduPilot's throttle failsafe lands the quad
+(`FS_THR_ENABLE` 3) and the OSD shows `RXLOSS`. Without a running bridge the quad will not arm.
+
+For scripted flights without a radio use `--rc mavproxy` (MAVProxy's RC, as before).
 
 ## Camera in ROS 2
 
@@ -111,5 +142,5 @@ D3D12 hard-froze Windows; do not enable it until the Intel graphics driver has b
 1. ✅ Environment and launch scripts (stock iris in the `iris_runway` world)
 2. ✅ 5" FPV quad model + ArduCopter parameters
 3. ✅ FPV camera: pilot view window + ROS 2 `/fpv/image_raw`
-4. RadioMaster TX12 transmitter (USB) → UDP → SITL
+4. ✅ RadioMaster TX12 transmitter (USB) → UDP → SITL, textured ground
 5. World with gates and targets for CV

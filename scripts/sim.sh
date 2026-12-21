@@ -10,6 +10,8 @@
 #   --view MODE      fpv: FPV camera window with OSD, Gazebo without GUI (default for fpv)
 #                    gazebo: Gazebo GUI (default for iris) | both | none
 #   --headless       same as --view none
+#   --rc SOURCE      tx: transmitter via tools/rc_bridge.py on Windows, with failsafe relay
+#                    (default for fpv) | mavproxy: MAVProxy's RC (default for iris, scripts)
 #   --wipe           wipe SITL eeprom so default params are reloaded
 #   --no-console     plain MAVProxy prompt, no console/map windows
 #
@@ -25,6 +27,7 @@ WORLD=""
 FRAME=""
 PARAM_FILES=()
 VIEW=""
+RC=""
 WIPE=0
 CONSOLE=1
 EXTRA=()
@@ -37,25 +40,40 @@ while (($#)); do
         --params)     PARAM_FILES+=("$(realpath "$2")"); shift 2 ;;
         --view)       VIEW=$2; shift 2 ;;
         --headless)   VIEW=none; shift ;;
+        --rc)         RC=$2; shift 2 ;;
         --wipe)       WIPE=1; shift ;;
         --no-console) CONSOLE=0; shift ;;
         --)           shift; EXTRA=("$@"); break ;;
-        -h|--help)    sed -n '2,19p' "$0"; exit 0 ;;
+        -h|--help)    sed -n '2,21p' "$0"; exit 0 ;;
         *)            echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
     esac
 done
 
 case $PRESET in
-    fpv)  : "${WORLD:=fpv_field.sdf}";   : "${FRAME:=quad}";        : "${VIEW:=fpv}"
+    fpv)  : "${WORLD:=fpv_field.sdf}";   : "${FRAME:=quad}";        : "${VIEW:=fpv}";    : "${RC:=tx}"
           PARAM_FILES=("$FPVSIM_ROOT/config/fpv_quad.parm" "${PARAM_FILES[@]}") ;;
-    iris) : "${WORLD:=iris_runway.sdf}"; : "${FRAME:=gazebo-iris}"; : "${VIEW:=gazebo}" ;;
+    iris) : "${WORLD:=iris_runway.sdf}"; : "${FRAME:=gazebo-iris}"; : "${VIEW:=gazebo}"; : "${RC:=mavproxy}" ;;
     *)    echo "unknown preset: $PRESET (fpv | iris)" >&2; exit 2 ;;
 esac
 case $VIEW in
     fpv|gazebo|both|none) ;;
     *) echo "unknown view: $VIEW (fpv | gazebo | both | none)" >&2; exit 2 ;;
 esac
+case $RC in
+    tx|mavproxy) ;;
+    *) echo "unknown rc source: $RC (tx | mavproxy)" >&2; exit 2 ;;
+esac
 SITL_DIR=$FPVSIM_STATE/sitl-$PRESET
+
+# One simulation at a time: a second one would fight over the same ports, gz topics, logs and
+# SITL state, and its cleanup could hit the first one's processes.
+# (`|| true`: grep finding nothing is the normal case and must not trip `set -e -o pipefail`.)
+busy=$(ss -Hlntu 2>/dev/null | awk '{print $5}' | grep -E ':(5501|5510|5760|9002)$' | sort -u | tr '\n' ' ' || true)
+if [[ -n $busy ]]; then
+    echo "another simulation seems to be running (ports in use: $busy). Stop it first:" >&2
+    pgrep -af "gz sim|arducopter|sim_vehicle|rc_relay" >&2 || true
+    exit 1
+fi
 
 mkdir -p "$FPVSIM_STATE/logs" "$SITL_DIR"
 
@@ -95,6 +113,7 @@ cleanup() {
     # abort cleanup under `set -e` and leave Gazebo running.
     set +e
     [[ -n ${VIEWER_PID:-} ]] && kill "$VIEWER_PID" 2>/dev/null
+    [[ -n ${RELAY_PID:-} ]] && kill "$RELAY_PID" 2>/dev/null
     if pgrep -s "$GZ_PID" >/dev/null; then
         echo "stopping Gazebo..." 2>/dev/null
         # The gz launcher stops its children itself on INT (and escalates to KILL); give it time.
@@ -102,9 +121,16 @@ cleanup() {
         for _ in {1..60}; do pgrep -s "$GZ_PID" >/dev/null || break; sleep 0.25; done
         pkill -KILL -s "$GZ_PID" 2>/dev/null || true
     fi
-    # Normally sim_vehicle.py stops the vehicle itself; this catches the rest. Exact path, so
-    # SITL instances from other ArduPilot checkouts are not touched.
-    pkill -KILL -f "^$ARDUPILOT_HOME/build/sitl/bin/arducopter " 2>/dev/null || true
+    # Normally sim_vehicle.py stops the vehicle itself; this catches the rest. Only our own
+    # instance: it runs in our SITL directory and in our terminal session (the launcher it was
+    # started from has exited, so it is no longer our descendant).
+    local pid sid
+    sid=$(ps -o sid= -p $$ | tr -d ' ')
+    for pid in $(pgrep -f "^$ARDUPILOT_HOME/build/sitl/bin/arducopter "); do
+        if [[ $(readlink "/proc/$pid/cwd") == "$SITL_DIR" && $(ps -o sid= -p "$pid" | tr -d ' ') == "$sid" ]]; then
+            kill -KILL "$pid" 2>/dev/null
+        fi
+    done
 }
 trap cleanup EXIT INT TERM HUP
 
@@ -129,6 +155,15 @@ if [[ $VIEW == fpv || $VIEW == both ]]; then
     # MAVProxy requests telemetry at 4 Hz by default: too choppy for roll/pitch on the OSD.
     sv_args+=(--out=127.0.0.1:14552 --mavproxy-args=--streamrate=20)
     echo "FPV view: keys f fullscreen, o OSD, s screenshot, q close; log: $FPVSIM_STATE/logs/fpv_view.log"
+fi
+
+# Transmitter: the Windows bridge sends to the relay on :5510, the relay feeds SITL's RC port and
+# applies receiver-style failsafe. MAVProxy must not send RC to SITL as well (--no-rcin).
+if [[ $RC == tx ]]; then
+    python "$FPVSIM_ROOT/tools/rc_relay.py" >"$FPVSIM_STATE/logs/rc_relay.log" 2>&1 &
+    RELAY_PID=$!
+    sv_args+=(--no-rcin)
+    echo "RC: start the bridge on Windows:  python tools\\rc_bridge.py   (relay log: $FPVSIM_STATE/logs/rc_relay.log)"
 fi
 
 # ArduCopter runs in the background with output in a log, not in an extra terminal window.

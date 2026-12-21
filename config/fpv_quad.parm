@@ -51,6 +51,29 @@ ACRO_Y_RATE      360
 ACRO_Y_EXPO      0.2
 ACRO_TRAINER     0
 ACRO_OPTIONS     1
+# Throttle curve in ACRO. ArduPilot maps the stick through out = in*(1-e) + e*in^3 with
+# e = (0.5 - thr_mid) / 0.375, thr_mid = hover thrust by default. With this quad's 12.5 % hover
+# that is a pure cube (mid stick = 12.5 % thrust). 0.22 puts hover at ~35 % stick and makes the
+# curve close to Betaflight's (stick -> motor speed, thrust ~ stick^2). STABILIZE / ALT_HOLD keep
+# ArduPilot's "mid stick = hover / hold altitude".
+ACRO_THR_MID     0.22
+
+# RC from the transmitter (tools/rc_bridge.py -> tools/rc_relay.py -> SITL). Channels 1-4 are
+# AETR at exactly 1000..2000 (ranges come from copter.parm), Mode 2 sticks.
+# Ch 5: arm switch (SF). Ch 6: flight mode switch (SC), 1000 / 1500 / 2000 land in
+# FLTMODE1 / FLTMODE4 / FLTMODE6; neighbours are set too, so slightly off values still work.
+RC5_OPTION       153
+RC7_OPTION       0
+FLTMODE_CH       6
+FLTMODE1         0
+FLTMODE2         0
+FLTMODE3         2
+FLTMODE4         2
+FLTMODE5         1
+FLTMODE6         1
+# Receiver-style failsafe: rc_relay.py drops throttle to 950 us when the bridge goes silent.
+FS_THR_ENABLE    3
+FS_THR_VALUE     975
 
 # Logging: Copter default plus ATTITUDE_FAST (RATE/ATT at loop rate) for tuning analysis.
 LOG_BITMASK      180223

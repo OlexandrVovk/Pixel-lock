@@ -429,3 +429,158 @@ it. It belongs to the world (stage 5), but may need to come earlier.
 - Before/after pair: camera frame with props in the corners vs with the visibility mask.
 - The "9 fps vs 60 fps" contrast: what CPU rendering can do when you stop rendering things nobody
   looks at.
+
+---
+
+## Stage 4: Flying with a real transmitter (2026-12-21)
+
+### Goal
+
+Fly the simulated quad with a RadioMaster TX12 (EdgeTX) plugged into the laptop over USB:
+sticks for roll/pitch/throttle/yaw, switch SF to arm, three-position switch SC for flight modes
+(STABILIZE / ALT_HOLD / ACRO).
+
+### First, a ground worth flying over
+
+Stage 3 ended with a uniform green plane: no sense of speed or height from the FPV view. Before
+touching the radio we gave the world a textured ground:
+
+- `tools/make_ground_texture.py` generates it procedurally (no third-party assets, no license
+  questions). Noise made by filtering white noise in the frequency domain is periodic by
+  construction, so the texture tiles seamlessly. Three scales: dry and bare patches over
+  several metres, grass clumps at decimetres, blade-level grain. One 1024 px tile covers
+  25 x 25 m (~2.4 cm per pixel).
+- The first version was too subtle (a nearly uniform green with specks); doubling the
+  large-scale contrast made patches readable from 6 m.
+- `models/fpv_ground`: a 4 km x 4 km quad mesh (OBJ) whose UVs run 0..160, so the tile repeats
+  every 25 m, plus a plain collision plane. The camera's far clip went from 400 to 1500 m so the
+  ground reaches almost to the horizon. Still 60 frames/s on CPU rendering.
+
+### The RC chain
+
+```
+TX12 --USB joystick--> tools/rc_bridge.py (Windows) --UDP :5510--> tools/rc_relay.py (WSL)
+     --UDP 127.0.0.1:5501--> ArduCopter SITL RC input
+```
+
+- **Reading the radio on Windows.** In USB joystick mode EdgeTX exposes 8 axes (the model's
+  mixer channels 1-8). pygame sees it; the bridge sets SDL's "background joystick events" hint so
+  it keeps reading while the FPV window has focus. Curiosity: the radio calls itself
+  "RM TX16S Joystick"; EdgeTX uses one USB name for several RadioMaster models.
+- **Calibration wizard.** The user did not know the channel order, so `rc_bridge.py --calibrate`
+  asks to hold each stick at both ends and each switch in each position, finds the axis that
+  moved most, and stores axis, direction and end values in `%USERPROFILE%\.fpvsim\rc_bridge.json`.
+  If a switch does not move any axis, it explains how to add `CH5 = SF`, `CH6 = SC` to the
+  EdgeTX mixer.
+- **Getting into WSL.** WSL2 in NAT mode gets a new IP address on every boot. The bridge asks
+  `wsl.exe hostname -I` and sends there; Windows-to-WSL UDP needs no firewall changes (the relay
+  saw packets from 172.23.240.1, the Windows side of the NAT).
+- **SITL's RC input** (read from `AP_RCProtocol_UDP.cpp` in 4.7.3): a datagram of 8 or 16
+  `uint16` PWM values on UDP 5501, consumed at 50 Hz. MAVProxy normally sends its own RC values to
+  the same port (`--sitl 127.0.0.1:5501`); two senders would fight, so with the radio
+  `sim_vehicle.py` runs with `--no-rcin`. `sim.sh --rc tx | mavproxy` picks the source: `tx` for
+  flying, `mavproxy` for scripted tests.
+
+### A receiver needs a failsafe
+
+Reading the same source file showed that SITL **never times out** its UDP RC input: it keeps
+feeding the last packet forever. A crashed bridge, an unplugged radio or a sleeping laptop would
+leave the quad flying on frozen sticks. A real receiver handles this with a failsafe, so we
+added one: `tools/rc_relay.py` sits in front of SITL's port, forwards packets, and after 0.3 s of
+silence sends what a receiver in failsafe would, throttle 950 us and everything else centred.
+ArduPilot's throttle failsafe (`FS_THR_VALUE` 975, `FS_THR_ENABLE` 3 = always land) does the
+rest, and the OSD shows `RXLOSS`. Side effect, intended: with no bridge running, the quad refuses
+to arm ("Radio failsafe on"), exactly like a real quad with its radio off.
+
+### ArduPilot settings for the switches
+
+- `RC5_OPTION 153` (arm/disarm): below 1200 us disarms, above 1800 us arms; arming needs low
+  throttle.
+- `FLTMODE_CH 6`. The stock SITL `copter.parm` puts the mode switch on channel 5 (our arm
+  switch) with an unrelated set of modes (CIRCLE, LAND, RTL, AUTO, LOITER, STABILIZE), so both
+  had to be overridden. The bridge sends 1000 / 1500 / 2000 us for SC; ArduPilot's mode bands
+  (< 1231, ..., >= 1750) put those into FLTMODE1 / 4 / 6, and the neighbouring slots get the same
+  modes so slightly-off values still land right.
+
+### Automated check, before the user touched the sticks
+
+A script played the transmitter through the relay with the same packets as the bridge:
+
+| Step | Result |
+|---|---|
+| No bridge | relay in failsafe (ch3 = 950); arming refused: "Radio failsafe on" |
+| Bridge up, SF to arm | armed, STABILIZE |
+| Throttle 70 % for 2.5 s in STABILIZE | climbed to 35 m (T/W 8 is no joke) |
+| SC middle: ALT_HOLD, mid throttle | altitude held, 39.6 m -> 39.6 m |
+| SC down: ACRO, 40 % roll stick for 0.5 s | 187 deg/s peak (expected ~180 from rate 600 / expo 0.3); 91 deg of roll kept after centring, as ACRO should |
+| Back to ALT_HOLD | levelled to 0.2 deg |
+| Bridge stopped | failsafe after 0.3 s, LAND, disarmed |
+
+### First flight with the real radio, and a throttle surprise
+
+Calibration worked first time and the user flew all three modes. One complaint: at mid stick the
+OSD showed about 16 % throttle, not the expected ~50 %. The calibration was fine (throttle on axis
+2, -1..+1 mapped to 1000..2000 us). The flight log explained the rest:
+
+| Throttle stick | Thrust out (CTUN.ThO) |
+|---|---|
+| 30-40 % | 4.6 % |
+| 40-50 % | 9.4 % |
+| 50-60 % | 15 % |
+| 70-80 % | 45 % |
+| 90-100 % | 85 % |
+
+ArduPilot shapes the pilot's throttle with `out = in(1 - e) + e * in^3`, where
+`e = (0.5 - thr_mid) / 0.375` and `thr_mid` is the hover thrust, so that mid stick means hover.
+Our quad hovers at 12.5 % thrust, which makes `e = 1`: a pure cube. Half the stick travel did
+almost nothing. Two fixes, both chosen by the user:
+
+- **OSD `THR` shows the stick position** (as Betaflight does), not ArduPilot's output thrust.
+- **`ACRO_THR_MID 0.22`** (ACRO uses it instead of the hover thrust when set): hover moves to
+  ~35 % stick and the curve becomes close to Betaflight's, where the stick sets motor speed and
+  thrust grows with its square (35 % -> 12.5 %, 50 % -> 22 % vs 25 % in Betaflight, 75 % -> 51 %
+  vs 56 %). STABILIZE and ALT_HOLD keep ArduPilot's "mid stick = hover / hold altitude".
+
+After a restart with the new parameters the user confirmed it flies as expected.
+
+### An incident: the test that killed the pilot's session
+
+To verify the new throttle curve, an automated test started a second simulation while the user
+was flying their own. The test's relay could not bind its port, and worse, `sim.sh`'s cleanup
+killed ArduCopter by binary path, which also matched the user's instance: their simulation lost
+its vehicle mid-session (and the test overwrote shared logs and wiped the shared SITL state).
+
+Fixes:
+
+- `sim.sh` refuses to start while the simulation's ports (5501, 5510, 5760, 9002) are in use,
+  and lists who holds them.
+- Cleanup kills only its own ArduCopter: same SITL directory and same terminal session (the
+  vehicle is no longer a descendant of `sim.sh`, because the launcher that started it exits).
+- Process rule for the tools: check for a running simulation before any test, ask instead of
+  starting a second one.
+
+The guard itself then shipped with a bug: `busy=$(ss ... | grep ...)` under
+`set -euo pipefail` makes the whole script exit silently whenever grep finds nothing, i.e.
+whenever everything is fine. `|| true` inside the substitution fixed it; both cases are now
+checked (free ports: continues; a port taken: refuses with a message).
+
+### OSD tweak
+
+The battery voltage (a constant 12.6 V from SITL's battery model) gave way to the armed state in
+the top-right corner: `DISARMED` in white, `ARMED` in red.
+
+### Open
+
+- The 1800 deg/s² input shaping ceiling from stage 2 did not come up in the first flights; it
+  stays a tuning knob for later.
+
+### Notes for the article
+
+- The RC chain diagram, and the "SITL never times out its RC input" finding with the relay as
+  the fix: a good example of reading the source instead of trusting a happy path.
+- Throttle curve table from the log, before/after `ACRO_THR_MID`; a plot of thrust vs stick for
+  ArduPilot (cube), ArduPilot with `ACRO_THR_MID 0.22`, and Betaflight.
+- Screenshots to take in the next flight (key `s` in the FPV window): the new OSD with
+  `ARMED` and the textured ground at low altitude.
+- The incident is worth telling honestly: a helper process killing the pilot's session is
+  exactly the kind of failure people hit when automating around a human in the loop.

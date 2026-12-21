@@ -94,7 +94,7 @@
           <visibility_mask>4294967293</visibility_mask>
           <horizontal_fov>1.92</horizontal_fov>
           <image><width>640</width><height>480</height><format>R8G8B8</format></image>
-          <clip><near>0.02</near><far>400</far></clip>
+          <clip><near>0.02</near><far>1500</far></clip>
         </camera>
       </sensor>
 

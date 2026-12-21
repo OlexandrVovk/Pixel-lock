@@ -1,0 +1,13 @@
+# Ground plane for fpv_ground: 4 km x 4 km, centred on the origin.
+# UVs run 0..160, so the 25 m texture tile repeats 160 times per side.
+v -2000 -2000 0
+v 2000 -2000 0
+v 2000 2000 0
+v -2000 2000 0
+vt 0 0
+vt 160 0
+vt 160 160
+vt 0 160
+vn 0 0 1
+f 1/1/1 2/2/1 3/3/1
+f 1/1/1 3/3/1 4/4/1
