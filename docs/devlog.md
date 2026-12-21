@@ -1,0 +1,431 @@
+# Pixel-lock devlog
+
+Building an FPV drone simulator on Gazebo Harmonic + ArduCopter SITL inside WSL2, step by step.
+This log records what we did, what broke, how we found out why, and the reasoning behind each
+decision: raw material for a write-up. Newest stage at the bottom.
+
+Goals of the simulator:
+
+- **Manual FPV piloting**: fly with a real transmitter (RadioMaster TX12 over USB) from an FPV view.
+- **Computer vision**: get the FPV camera stream into ROS 2 / OpenCV to develop detection and
+  tracking.
+
+---
+
+## Stage 0: Environment audit and a fresh ArduPilot (2026-12-21)
+
+### Starting point
+
+The machine: a Windows 11 laptop (16 cores, 15 GB RAM visible to WSL, Intel Arc 140T integrated
+GPU) with WSL2 running Ubuntu 24.04. Already installed: Gazebo Harmonic (gz-sim 8.16), ROS 2 Jazzy
+with `ros_gz_bridge`/`ros_gz_image`, and an existing ArduPilot checkout (a work branch based on
+Plane 4.5.7).
+
+Two findings from the audit shaped everything after it:
+
+- **Rendering silently ran on the CPU.** `glxinfo -B` reported `llvmpipe`. The Arc GPU is
+  reachable through WSLg's D3D12 Mesa driver, but only with `GALLIUM_DRIVER=d3d12`; with it,
+  `glxinfo` reported `D3D12 (Intel(R) Arc(TM) 140T GPU)` and OpenGL 4.6. For a simulator whose
+  point is a camera image, this looked like the first thing to fix. (Stage 1 shows why it wasn't.)
+- **The ardupilot_gazebo plugin was missing.** This is the official bridge between Gazebo
+  Harmonic and ArduPilot SITL (JSON over UDP, lock-step).
+
+### Choosing the flight stack
+
+Options considered for the "flight controller" in the loop:
+
+| Option | For | Against |
+|---|---|---|
+| **ArduPilot SITL** (chosen) | Already on the machine; official Gazebo Harmonic plugin; MAVLink, ACRO/STABILIZE/GUIDED modes; scriptable with pymavlink | Not the firmware most FPV pilots fly |
+| Betaflight SITL | The "real" FPV feel in acro | No ready Gazebo integration (we'd write the UDP bridge), no MAVLink for automation |
+| PX4 SITL | First-class Gazebo Harmonic support | Not installed; another toolchain to build |
+
+ArduPilot won on "fastest path to something flying" plus MAVLink scripting, which we use heavily
+for automated flight tests.
+
+### A fresh ArduPilot instead of the work checkout
+
+We first tried to build ArduCopter SITL inside the existing checkout. It was configured for a
+flight controller board (`CubeOrange`), so the plan was to back up the waf configuration, build
+for `sitl` and restore. The build failed, and rather than debug a work branch we decided to start
+clean: delete the old checkout (after verifying every commit existed on a remote) and clone the
+latest stable Copter.
+
+- `ArduCopter-stable` pointed to **Copter-4.7.3**; shallow clone with submodules
+  (`--depth 1 --recurse-submodules --shallow-submodules`), 1.4 GB.
+- Built with `./waf configure --board sitl && ./waf copter` in about a minute, using a dedicated
+  Python venv (`~/venvs/sim`: MAVProxy, pymavlink, `empy==3.3.4`).
+- `ardupilot_gazebo` built from `main` with `GZ_VERSION=harmonic`. It talks to SITL over UDP, so it
+  does not depend on the ArduPilot version.
+
+### Smoke test and first gotchas
+
+Headless Gazebo with the stock `iris_runway` world plus `arducopter --model JSON`: SITL reached
+"ArduPilot Ready", EKF3 aligned, GPS detected. Two things worth knowing:
+
+- SITL prints `No JSON sensor message received, resending servos` at startup and shutdown. It is
+  normal: it just means Gazebo isn't answering *yet* (or anymore).
+- `gz sim` and `arducopter` **ignore SIGTERM** from `timeout`. Our test processes kept running after
+  their timeouts; they had to be killed by PID. Foreshadowing for stage 1.
+
+---
+
+## Stage 1: One-command launch, and a frozen laptop (2026-12-21)
+
+### Goal
+
+`scripts/sim.sh`: start Gazebo, ArduCopter SITL and MAVProxy with one command, and stop all of it
+cleanly. Without touching `~/.bashrc`/`~/.profile` (the user's work ArduPilot must keep working).
+
+### What we built
+
+- `scripts/env.sh`: paths (ArduPilot, plugin, venv, state dir `~/.fpvsim`), Gazebo resource and
+  plugin paths, venv activation. Every path overridable by an environment variable.
+- `scripts/sim.sh`: starts `gz sim`, waits for the world's `/clock` topic, then runs
+  `sim_vehicle.py -v ArduCopter --model JSON -N`. Two details:
+  - it calls `sim_vehicle.py` by full path, because `~/.profile` put *another* ArduPilot checkout
+    first in `PATH`;
+  - `-N` (no rebuild) matters: without it `sim_vehicle.py` reconfigures and rebuilds on every start.
+- `.gitattributes` with `eol=lf`: git on Windows had `core.autocrlf=true`, which would have
+  checked out the shell scripts with CRLF and broken them in bash. (The README turned out to be
+  UTF-16; git treated it as binary. Converted to UTF-8.)
+
+### The GPU detour
+
+First launch with the GUI and `GALLIUM_DRIVER=d3d12`: SITL never came up, MAVProxy reported
+`link 1 down`. The Gazebo log explained why:
+
+```
+D3D12: Removing Device.
+glx: failed to create drisw screen
+X Error of failed request:  GLXBadFBConfig
+Escalating to SIGKILL on [Gazebo Sim GUI]
+```
+
+The GUI process crashed on OpenGL context creation, and the `gz sim` launcher then killed the
+physics server too. ArduPilot SITL in lock-step waits for sensor data from Gazebo, so it simply
+stalled.
+
+The driver itself looked fine (`glxinfo`/`eglinfo` showed OpenGL 4.6 Core on the Arc), so we ran a
+series of short GUI experiments with different settings. In the middle of them **the laptop froze
+completely**, and only a hard reboot helped. Windows logged nothing except "the system has rebooted
+without cleanly shutting down".
+
+What happened, as far as we can tell: `D3D12: Removing Device` means the GPU device was lost; the
+same Arc GPU drives the Windows desktop; and two Gazebo instances from the experiments had leaked
+(see the next section) and kept rendering. A device loss from inside WSL took the whole machine
+down.
+
+Decisions:
+
+- **CPU rendering by default.** `env.sh` unsets `GALLIUM_DRIVER`; GPU rendering is opt-in with
+  `FPVSIM_GPU=1` and documented as dangerous until the Intel driver (May 2026,
+  32.0.101.8801) is updated.
+- **No automated GPU experiments.** One instance at a time, with the user's OK, and a check that
+  everything exited.
+
+### Making cleanup actually work
+
+The leaked processes during the GPU experiments were a real bug, and `sim.sh` had the same
+weaknesses. Three separate problems:
+
+1. **`gz sim` escapes process-group kills.** The launcher (a Ruby script) forks the server and the
+   GUI and calls `setpgid(0, 0)` in each child, so `kill -- -$PGID` never reaches them. Fix: start
+   Gazebo with `setsid` and clean up by *session* (`pkill -s $SID`), which `setpgid` doesn't change.
+   Also give the launcher time: on SIGINT it stops its children itself, waiting up to 5 s each
+   before escalating to SIGKILL. Our first version sent KILL after 3 s, orphaning them.
+2. **Cleanup died on a closed terminal.** When the terminal (or tmux session) goes away, the trap's
+   `echo "stopping Gazebo..."` fails with EIO, and under `set -e` the script exits right there,
+   before killing anything. Fix: `set +e` inside the cleanup function and silence its output.
+3. **The vehicle binary outlived `sim_vehicle.py`.** `sim_vehicle.py` starts ArduCopter in an extra
+   xterm or tmux window and later finds its processes through a `SIM_VEHICLE_SESSION` environment
+   variable, which a new tmux window doesn't inherit. Fix: `SITL_RITW_TERMINAL` pointing to a
+   tiny wrapper (`scripts/sitl_bg.sh`) that runs ArduCopter in the background with output to
+   `~/.fpvsim/logs/arducopter.log`. No extra window, and `sim_vehicle.py` can clean it up. Plus a
+   fallback `pkill` on the exact binary path, so other SITL instances on the machine are safe.
+
+Verified with a headless test for each way of stopping: closing the terminal and Ctrl+C both leave
+nothing behind within 0-1 s. (MAVProxy 1.8's `exit` command does nothing by default; it needs the
+`requireexit` setting. Ctrl+C is the way out.)
+
+### Results (CPU rendering, stock iris)
+
+| Check | Result |
+|---|---|
+| Renderer | llvmpipe (CPU) |
+| Real-time factor | 1.0 (0.55-0.65 during the first seconds) |
+| iris gimbal camera | ~9 frames/s |
+| GUIDED takeoff to 5 m | 7.9 s, level hover, 31 % throttle |
+| LAND | landed and disarmed in 20 s |
+
+9 frames/s is enough for CV experiments, not for flying FPV by eye. Revisit after the GPU driver
+update.
+
+### Notes for the article
+
+- Screenshot: Gazebo GUI with the iris on the runway.
+- The "GPU froze my laptop" story is a good hook: WSLg + D3D12 + a shared GPU is a sharp edge.
+- The `setpgid` / session-kill detail is a nice small war story for anyone scripting Gazebo.
+
+---
+
+## Stage 2: A 5" FPV quad with its own flight physics (2026-12-21)
+
+### Goal
+
+Replace the stock iris (1.5 kg, slow, a photography platform) with a generic 5" freestyle quad and
+ArduCopter parameters for it, verified by automated flight tests.
+
+Target airframe: X frame, 225 mm motor-to-motor, 650 g all-up, 5.1x4.3" props on ~1950 KV / 6S.
+That means about 33,400 rpm (3500 rad/s) and ~1.3 kgf static thrust per motor: thrust-to-weight
+around 8, hover at ~35 % rotor speed (12.5 % of max thrust).
+
+### Why not copy the iris
+
+The iris model makes thrust by attaching Gazebo's `LiftDrag` system to each rotor blade and
+actually spinning the rotor joints. To keep that stable at a 1 ms physics step, the rotors spin
+slowly (838 rad/s) and the blades are oversized to compensate. Scaling that to a 5" quad keeps the
+same compromise: the blade's centre of pressure moves at ~38 m/s instead of ~155 m/s on a real
+prop. Everything that depends on airflow relative to blade speed is then exaggerated about four
+times:
+
+- climb: inflow from above reduces the blade's angle of attack. At 5 m/s climb, the model loses
+  ~45 % of its thrust, and vertical speed tops out around 10 m/s (real 5" quads punch out at 30+);
+- forward flight: the advancing/retreating blade asymmetry becomes huge. At 20 m/s it is roughly
+  38 ± 20 m/s at the blade, so lift differs by a factor of ~10 between the two sides.
+
+Fine for an iris cruising at 5 m/s, wrong for an FPV quad at 30 m/s.
+
+Second candidate: Gazebo's built-in `MulticopterMotorModel` (the PX4 motor model: thrust ∝ ω²,
+motor time constants, rotor drag). Two problems: it takes all motors in one `gz.msgs.Actuators`
+message, while ArduPilotPlugin publishes one `gz.msgs.Double` per channel, so it would need a
+bridge plugin anyway; and it has no thrust loss with airspeed, so the simulated top speed would be
+unrealistic.
+
+### FpvQuadDynamics
+
+So we wrote a small Gazebo system, `plugins/FpvQuadDynamics.cc` (~260 lines of C++). Per motor,
+every physics step:
+
+- **ESC/motor response**: first-order lag towards `throttle * 3500 rad/s` (20 ms up, 30 ms down)
+  with an angular acceleration limit standing in for the motor's torque limit;
+- **thrust** `k_T * ω²`, scaled by `1 - v_axial / v_pitch`, where `v_pitch` is the prop's pitch
+  speed (4.3" pitch × rev/s). A common first-order model of dynamic thrust: it limits climb
+  rate and top speed in a believable way (~140 km/h);
+- **yaw reaction** from prop drag torque (`k_Q * thrust`) and from spinning the motor up
+  (`J_rotor * dω/dt`), the effect that makes yaw snappy on real FPV quads;
+- **rotor H-drag** against in-plane airflow; **airframe drag** `½ρ·CdA·v|v|` per body axis.
+
+All forces go to the base link (centre of mass at its origin). The rotor joints only spin for
+visuals, at ω/20.
+
+Wiring it to ArduPilot: ArduPilotPlugin's `COMMAND` control type publishes each channel's
+normalized throttle (PWM 1000..2000 → 0..1) on a gz-transport topic, and our system subscribes
+to it. Both live in the same process and our system is loaded after ArduPilotPlugin, so it
+applies the current step's command, at worst the previous one (1 ms), and lock-step with SITL is
+preserved. One quirk:
+ArduPilotPlugin refuses to run unless every control names an existing joint, even for `COMMAND`
+controls that never touch it. Another reason to keep visual rotor joints.
+
+The plugin is built out of the repo (`~/.fpvsim/build/plugins`) by `scripts/build_plugins.sh`,
+which `sim.sh` runs on every start (incremental, ~1 s).
+
+### Numbers behind the model
+
+- `k_T = 12.75 N / 3500² = 1.04e-6 N/(rad/s)²`. Hover: ω = 1238 rad/s, 35 % of max, so
+  `MOT_THST_HOVER = 0.125`.
+- Rotor speed is linear in throttle and thrust quadratic in rotor speed, so the thrust curve is
+  purely quadratic: `MOT_THST_EXPO = 1.0`, which lets ArduPilot linearize it exactly.
+- Body drag: CdA of 0.010 / 0.012 / 0.025 m² (front / side / top). Predicted pitch for 10 m/s
+  cruise: ~18°.
+- Rate PID starting point from the control authority instead of guessing: a full roll output gives
+  ±0.5 of max thrust per motor in ArduPilot's X mixer, i.e. 4 × 0.5 × 12.75 N × 0.0795 m = 2.0 N·m,
+  or ~1270 rad/s² with I_xx = 0.0016 kg·m². For a ~50 rad/s rate loop with 20 ms motors that gives
+  `ATC_RAT_RLL_P ≈ 0.04`. Real 5" ArduPilot tunes sit around 0.03-0.06, a good sanity check.
+
+ArduPilot 4.7 renamed some parameters that most tutorials still use: `ANGLE_MAX` is now
+`ATC_ANGLE_MAX`, and `ATC_ACCEL_R_MAX` (centidegrees/s²) is now `ATC_ACC_R_MAX` (degrees/s²).
+We checked every name against the 4.7.3 source before writing `config/fpv_quad.parm`.
+
+### Launch presets
+
+`sim.sh` now defaults to the FPV quad in a new light world (`worlds/fpv_field.sdf`: grass, launch
+pad, four coloured reference poles, no shadows for CPU rendering). `--preset iris` keeps the stock
+setup for comparison. Each preset gets its own SITL state directory, because parameters stored in
+SITL's eeprom override the param files, and mixing two airframes' parameters is a silent trap.
+
+### Results (headless, automated via pymavlink)
+
+| Check | Result |
+|---|---|
+| Takeoff to 10 m (GUIDED) | 8.3 s, hover attitude noise < 0.01° (noise-free SITL sensors) |
+| Hover thrust | 12.5 % of max, as designed |
+| 30° roll / pitch attitude step | ~250 ms (10-90 %), no overshoot |
+| 90° yaw step | ~500 ms, 4 % overshoot |
+| 10 m/s cruise | 19.1° pitch (predicted ~18°) |
+| 360°/s roll, 1 s (a flip) | actual rate follows the target with ~27 ms lag, ±3 %; ~4 m height loss; level within 0.07° afterwards |
+
+### A measurement artifact that looked like a tuning problem
+
+The first flip test reported "90 % of 360°/s after 416 ms", sluggish for a quad with this much
+authority. Turning off ArduPilot's angular acceleration limit (`ATC_ACC_R_MAX = 0`) changed
+nothing, to the millisecond. That was the clue: the test, not the drone, was the problem.
+
+- Despite `SET_MESSAGE_INTERVAL` asking for 200 Hz, the `ATTITUDE` telemetry arrived through
+  MAVProxy at about **4 Hz**. The "rise time" was just the sampling grid.
+- The onboard dataflash log logs `RATE` at only 10 Hz by default. With `ATTITUDE_FAST` added to
+  `LOG_BITMASK` (180223), `RATE` is logged at the 400 Hz loop rate, and the picture was clear: the
+  actual roll rate tracks the desired one about 27 ms behind (the motor time constant), and the
+  controller output stays around 3 % of its range.
+- What limits the *desired* rate is input shaping: in 4.7 a zero acceleration limit falls back to
+  1800°/s², which is also the top of the documented range. So the two runs really were identical.
+
+Lesson: measure control loops from the onboard log at loop rate, never from telemetry. Fast
+logging is now on in `fpv_quad.parm`.
+
+Open question for stage 4: the 1800°/s² ceiling means ~0.3 s to reach 600°/s on full stick. A
+Betaflight quad feels snappier. The physics model has plenty of headroom; whether to go above the
+documented range is a decision to make with sticks in hand.
+
+### Gotcha: the invisible Gazebo window
+
+When the user first ran `sim.sh` themselves, MAVProxy's console and map appeared, but the Gazebo
+window didn't. The GUI was running fine. `xwininfo -root -tree` showed the window mapped and
+viewable, but at absolute coordinates around (-32730, -32709): WSLg had placed it off-screen.
+(MAVProxy's wx windows go through Wayland directly, while Gazebo is forced onto XWayland, which is
+why only Gazebo was affected.) Picking it from the taskbar and pressing Win+↑ brought it back.
+
+### Notes for the article
+
+- Screenshot: the FPV quad on the launch pad (red front props show the heading).
+- Plot from the dataflash log: desired vs actual roll rate during the flip (RATE.RDes / RATE.R at
+  400 Hz). Shows both the 27 ms tracking lag and the 1800°/s² ramp.
+- Diagram: ArduPilot SITL → JSON/UDP → ArduPilotPlugin → per-motor throttle → FpvQuadDynamics →
+  forces on the base link.
+- Short explainer: why slow-spinning simulated rotors distort fast flight (blade speed vs airspeed).
+
+---
+
+## Stage 3: FPV camera, pilot view and ROS 2 (2026-12-21)
+
+### Goal
+
+A camera on the quad that serves two consumers: a pilot looking at a window (low latency, an OSD
+like in goggles) and computer vision code in ROS 2.
+
+### The camera
+
+- **Pinhole, not wide-angle.** Real FPV cameras see 120-155 degrees through a fisheye lens.
+  Gazebo has a `wideanglecamera` sensor, but it renders a cube map (six views) per frame, six
+  times the cost, and we render on the CPU. A pinhole camera with 110 deg horizontal FOV
+  (`horizontal_fov` 1.92 rad) is a reasonable compromise; lens distortion can come later.
+- 640x480 (4:3 like most FPV cameras), 60 Hz, mounted at the front of the frame and tilted up 30
+  deg like a freestyle build. In level hover that puts the horizon in the lower third of the
+  image, as it should.
+- The front props were in view as solid red bars at the image edges (real props are a blur).
+  Rotor visuals now carry `visibility_flags` 2 and the camera a `visibility_mask` without that
+  bit, so the FPV camera ignores them while Gazebo's GUI still shows them.
+
+### 60 frames/s on the CPU
+
+The stock iris gimbal camera ran at ~9 frames/s in stage 1, so we expected to fight for frame
+rate. Instead, the FPV camera delivered **60 frames/s at a real-time factor of 1.0**, on the
+ground and in flight, with Gazebo running without its GUI. Two differences from stage 1: Gazebo's
+own 3D view was not rendering the scene a second time, and `fpv_field` is a light world (no
+shadows, a few primitives) compared with `iris_runway`. We did not isolate which of the two
+matters more; both are now defaults.
+
+That made the architecture decision easy: for flying, run Gazebo headless and show only the FPV
+camera.
+
+### Pilot view: our own viewer
+
+Options for showing the camera:
+
+| Option | Against |
+|---|---|
+| Gazebo GUI `ImageDisplay` plugin | Brings the Qt GUI along; no OSD |
+| ROS 2 `rqt_image_view` | Adds the ROS bridge hop for the pilot; no OSD |
+| **Own viewer on gz-transport** (chosen) | ~200 lines of Python |
+
+`tools/fpv_view.py` subscribes to the gz image topic through the gz-transport Python bindings
+(`python3-gz-transport13`; the simulator venv already includes system site-packages, so OpenCV,
+pymavlink and the bindings live together), and draws the frame with OpenCV. The OSD comes from a
+MAVLink stream that MAVProxy forwards to UDP 14552: flight mode, armed state, battery voltage,
+heading, roll and pitch, throttle, altitude and ground speed, drawn at window resolution so text
+stays sharp when the window is resized. `f` toggles fullscreen, `s` saves a screenshot.
+
+The OSD went through two quick iterations after the user looked at it in flight. The first
+version had a frame counter and a flight timer; those went, heading and roll/pitch numbers came
+in. Then the numbers were replaced by an **artificial horizon**.
+
+The horizon is not drawn the Betaflight way (a line rotated around the screen centre). Our
+camera is tilted up 30 deg, so a centred line would float 30 deg above the real horizon. Instead
+the viewer projects the true horizon through the camera model: it expresses world "up" in camera
+axes from roll, pitch and the uptilt, and draws the image line where viewing rays are level
+(`a(u - cx)/f + b(v - cy)/f + c = 0`, f from the 110 deg FOV). In level hover that line lands on
+y = 240 + 224 tan 30 = 369 px, exactly where the horizon is in the video. Holding roll 25 deg
+and pitch -10 deg at 15 m, the drawn line runs parallel to the visible horizon and about 2-3 deg
+above the edge of the ground plane. That gap is expected: the line is the true horizon, while the
+visible edge is the end of a 1000 m plane, 1.7 deg below it from 15 m (the remainder is telemetry
+latency).
+
+A third round made it look more like Betaflight: the `HDG` number became a **heading tape**
+(scrolling ticks every 10 deg, labels every 30 deg with N/E/S/W, the current value boxed under a
+pointer), the armed indicator went away, and two **stick boxes** appeared at the bottom centre:
+throttle/yaw on the left, pitch/roll on the right (Mode 2), from `RC_CHANNELS`. The viewer asks
+the vehicle for `RCMAP_*` so the boxes stay right if channels get remapped, and flips the pitch
+channel, where ArduPilot's low PWM means stick forward. The tape is driven by the ATTITUDE yaw
+(propagated like roll and pitch), not by `VFR_HUD.heading`, which is a whole number of degrees
+at 20 Hz and made the tape step. Checked in flight with MAVLink RC overrides: heading 047 with N
+and E on either side, the dots where the overridden channels put them.
+
+Attitude needs a decent update rate. MAVProxy requests telemetry at only 4 Hz by default (the
+same limit that fooled the stage 2 flip test), so in FPV view mode `sim.sh` passes
+`--mavproxy-args=--streamrate=20`. Video runs at 60 frames/s, so between ATTITUDE packets the
+viewer propagates roll and pitch with the reported body rates (Euler kinematics, at most 100 ms
+ahead); otherwise the line would visibly step during fast rolls.
+
+`sim.sh` gained `--view fpv | gazebo | both | none`. The FPV preset defaults to `fpv` (headless
+Gazebo + viewer), the iris preset to `gazebo`. The viewer is stopped together with everything
+else.
+
+### ROS 2 bridge
+
+`scripts/ros_bridge.sh` runs `ros_gz_bridge` with a YAML config (`config/ros_gz_bridge.yaml`):
+`/fpv/image_raw`, `/fpv/camera_info` and `/clock`. Image topics are lazy, so the bridge costs
+nothing until a ROS node subscribes. Measured with a Python (rclpy) subscriber:
+
+| Check | Result |
+|---|---|
+| `/fpv/image_raw` | rgb8 640x480, 44 Hz received by the Python test node (60 Hz published) |
+| Frame age vs `/clock` | median 4 ms, p95 5 ms |
+| `camera_info` | fx = fy = 224 (= 320 / tan(55 deg)), cx 320, cy 240 |
+
+One gotcha: the image `frame_id` (`fpv_quad/base_link/fpv_camera`) is a Gazebo frame, x forward.
+ROS vision code that does 3D geometry expects an optical frame (z forward); that rotation is not
+published yet.
+
+### Another cleanup bug
+
+After stopping `ros_bridge.sh` with SIGTERM, `parameter_bridge` kept running: `ros2 run` is a
+Python wrapper that does not forward SIGTERM to the process it starts. The script now `exec`s the
+bridge binary directly (`$(ros2 pkg prefix ros_gz_bridge)/lib/ros_gz_bridge/parameter_bridge`).
+
+### Results
+
+- FPV window on screen at 61-62 frames/s with OSD; `sim.sh` starts and stops it cleanly.
+- Headless camera: 60 frames/s, RTF 1.0, in flight as well.
+
+### Open issue: a featureless ground
+
+At 8 m the ground is a uniform green plane. A pilot judges speed and height from texture flowing
+under the quad, and CV needs features to track. Flying with sticks (stage 4) will be hard without
+it. It belongs to the world (stage 5), but may need to come earlier.
+
+### Notes for the article
+
+- `docs/img/stage3_fpv_view_osd.png`: FPV view with OSD in flight.
+- Before/after pair: camera frame with props in the corners vs with the visibility mask.
+- The "9 fps vs 60 fps" contrast: what CPU rendering can do when you stop rendering things nobody
+  looks at.

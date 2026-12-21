@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""FPV pilot view: the drone's camera straight from Gazebo, with a goggles-style OSD from MAVLink.
+
+Reads frames from a gz-transport image topic (no ROS in the path, lowest latency) and flight data
+from a MAVLink stream (MAVProxy forwards one to udp 14552 when sim.sh starts the viewer):
+flight mode, battery, heading tape, artificial horizon, stick positions (Betaflight-style
+overlay, Mode 2), throttle, altitude and ground speed.
+
+Keys: q / Esc quit, f fullscreen, o OSD on/off, s screenshot (~/.fpvsim/screenshots).
+"""
+import argparse
+import math
+import os
+import threading
+import time
+
+import cv2
+import numpy as np
+from gz.msgs10.image_pb2 import Image
+from gz.transport13 import Node
+
+WINDOW = "FPV"
+SHOT_DIR = os.path.expanduser("~/.fpvsim/screenshots")
+
+
+class FrameSource:
+    """Keeps the newest frame from a gz image topic."""
+
+    def __init__(self, topic):
+        self.lock = threading.Lock()
+        self.msg = None
+        self.seq = 0
+        self.node = Node()
+        if not self.node.subscribe(Image, topic, self._cb):
+            raise SystemExit("cannot subscribe to " + topic)
+
+    def _cb(self, msg):
+        with self.lock:
+            self.msg = msg
+            self.seq += 1
+
+    def latest(self):
+        with self.lock:
+            return self.seq, self.msg
+
+
+class Telemetry(threading.Thread):
+    """Listens to a MAVLink stream and keeps what the OSD shows."""
+
+    RCMAP = ("RCMAP_ROLL", "RCMAP_PITCH", "RCMAP_THROTTLE", "RCMAP_YAW")
+
+    def __init__(self, url):
+        super().__init__(daemon=True)
+        from pymavlink import mavutil
+        self.mavutil = mavutil
+        self.conn = mavutil.mavlink_connection(url, source_system=254)
+        self.data = {}
+        self.last_hb = 0.0
+        self.att = None        # (receive time, roll, pitch, yaw, p, q, r), radians
+        self.rc = None         # raw RC input PWM, index 0 = channel 1
+        # Stick -> channel mapping, ArduPilot defaults until the vehicle tells us (AETR).
+        self.rcmap = {"RCMAP_ROLL": 1, "RCMAP_PITCH": 2, "RCMAP_THROTTLE": 3, "RCMAP_YAW": 4}
+        self.rcmap_got = set()
+        self.rcmap_asked = 0.0
+
+    def run(self):
+        mav = self.mavutil.mavlink
+        while True:
+            msg = self.conn.recv_match(blocking=True, timeout=1.0)
+            if msg is None:
+                continue
+            t = msg.get_type()
+            if t == "HEARTBEAT" and msg.type != mav.MAV_TYPE_GCS:
+                self.data["mode"] = self.mavutil.mode_string_v10(msg)
+                self.last_hb = time.time()
+                if len(self.rcmap_got) < 4 and time.time() - self.rcmap_asked > 10:
+                    self.ask_rcmap(msg.get_srcSystem(), msg.get_srcComponent())
+            elif t == "VFR_HUD":
+                self.data["speed"] = msg.groundspeed
+                self.data["throttle"] = msg.throttle
+            elif t == "ATTITUDE":
+                self.att = (time.time(), msg.roll, msg.pitch, msg.yaw,
+                            msg.rollspeed, msg.pitchspeed, msg.yawspeed)
+            elif t == "RC_CHANNELS":
+                self.rc = [getattr(msg, "chan%d_raw" % i) for i in range(1, 19)]
+            elif t == "PARAM_VALUE" and msg.param_id in self.RCMAP:
+                self.rcmap[msg.param_id] = int(msg.param_value)
+                self.rcmap_got.add(msg.param_id)
+            elif t == "GLOBAL_POSITION_INT":
+                self.data["alt"] = msg.relative_alt / 1000.0
+            elif t == "SYS_STATUS" and msg.voltage_battery != 65535:
+                self.data["volt"] = msg.voltage_battery / 1000.0
+
+    def ask_rcmap(self, sysid, compid):
+        """Ask which RC channel carries each stick (the user may remap channels in stage 4)."""
+        self.rcmap_asked = time.time()
+        for name in self.RCMAP:
+            self.conn.mav.param_request_read_send(sysid, compid, name.encode(), -1)
+
+    def snapshot(self):
+        d = dict(self.data)
+        d["link"] = time.time() - self.last_hb < 3.0
+        d["attitude"] = self.attitude_now()
+        d["sticks"] = self.sticks()
+        return d
+
+    def attitude_now(self):
+        """Roll, pitch, yaw (rad) now. Telemetry arrives at ~20 Hz and video at 60, so propagate
+        the last ATTITUDE with its body rates (Euler kinematics) for up to 100 ms."""
+        if self.att is None:
+            return None
+        t, roll, pitch, yaw, p, q, r = self.att
+        dt = min(time.time() - t, 0.1)
+        sr, cr = math.sin(roll), math.cos(roll)
+        cp = max(0.1, abs(math.cos(pitch))) * (1 if math.cos(pitch) >= 0 else -1)
+        roll += (p + (q * sr + r * cr) * math.sin(pitch) / cp) * dt
+        pitch += (q * cr - r * sr) * dt
+        yaw += ((q * sr + r * cr) / cp) * dt
+        return roll, pitch, yaw
+
+    def sticks(self):
+        """Stick positions as a Mode 2 pilot sees them: (yaw, throttle, roll, pitch), each in
+        [-1, 1], + = right / up. On ArduPilot's pitch channel low PWM means stick forward."""
+        if not self.rc:
+            return None
+
+        def ch(name):
+            n = self.rcmap.get(name, 0)
+            v = self.rc[n - 1] if 1 <= n <= len(self.rc) else 0
+            if v in (0, 65535):
+                return None
+            return max(-1.0, min(1.0, (v - 1500) / 500.0))
+
+        vals = [ch("RCMAP_YAW"), ch("RCMAP_THROTTLE"), ch("RCMAP_ROLL"), ch("RCMAP_PITCH")]
+        if None in vals:
+            return None
+        yaw, thr, roll, pitch = vals
+        return yaw, thr, roll, -pitch
+
+
+WHITE, BLACK = (255, 255, 255), (0, 0, 0)
+
+
+def text(img, s, org, scale, color=WHITE, anchor="left"):
+    """OSD text with a dark outline, readable on sky and grass alike."""
+    font, thick = cv2.FONT_HERSHEY_SIMPLEX, max(1, int(round(scale * 2)))
+    (w, h), _ = cv2.getTextSize(s, font, scale, thick)
+    x, y = org
+    if anchor == "center":
+        x -= w // 2
+    elif anchor == "right":
+        x -= w
+    cv2.putText(img, s, (x, y), font, scale, BLACK, thick + 3, cv2.LINE_AA)
+    cv2.putText(img, s, (x, y), font, scale, color, thick, cv2.LINE_AA)
+
+
+def line(img, p, q, k, width=2):
+    """White line with a dark outline."""
+    cv2.line(img, p, q, BLACK, max(width + 2, int((width + 2) * k)), cv2.LINE_AA)
+    cv2.line(img, p, q, WHITE, max(1, int(width * k)), cv2.LINE_AA)
+
+
+def draw_horizon(img, roll, pitch, hfov, tilt, k):
+    """Artificial horizon projected through the FPV camera, so it lies on the real horizon in
+    the video. The camera is pinhole with horizontal FOV `hfov`, pitched up by `tilt` from the
+    body (FRD) frame; roll/pitch are the vehicle attitude, radians."""
+    h, w = img.shape[:2]
+    f = (w / 2.0) / math.tan(hfov / 2.0)
+    cx, cy = w / 2.0, h / 2.0
+    sr, cr = math.sin(roll), math.cos(roll)
+    sp, cp = math.sin(pitch), math.cos(pitch)
+    st, ct = math.sin(tilt), math.cos(tilt)
+    # World "up" in camera axes (x right, y down, z forward).
+    a = -sr * cp
+    b = sp * st - cr * cp * ct
+    c = sp * ct + cr * cp * st
+    # The horizon is where viewing rays are level: a*(u - cx)/f + b*(v - cy)/f + c = 0.
+    n2 = a * a + b * b
+    if n2 < 1e-9:
+        return                                  # looking straight up or down
+    C = c * f - a * cx - b * cy
+    dist = (a * cx + b * cy + C) / math.sqrt(n2)
+    if abs(dist) > 2 * (w + h):
+        return                                  # far outside the image
+    s = (a * cx + b * cy + C) / n2
+    x0, y0 = cx - a * s, cy - b * s             # point of the line closest to the image centre
+    n = math.sqrt(n2)
+    tx, ty = -b / n, a / n                      # unit vector along the line
+    gap, length = 60 * k, 2 * (w + h)           # gap in the middle keeps the centre readable
+    for sgn in (1, -1):
+        p = (int(x0 + sgn * tx * gap), int(y0 + sgn * ty * gap))
+        q = (int(x0 + sgn * tx * length), int(y0 + sgn * ty * length))
+        line(img, p, q, k)
+
+
+def draw_heading_tape(img, heading, k):
+    """Compass tape across the top: ticks every 10 deg, labels every 30 deg (N/E/S/W for the
+    cardinal points), the current heading boxed under a pointer in the middle."""
+    h, w = img.shape[:2]
+    cx = w // 2
+    half = int(0.23 * w)                    # tape spans 46 % of the width
+    span = 60.0                             # degrees from the centre to either end
+    px_per_deg = half / span
+    base = int(58 * k)                      # tick baseline
+    names = {0: "N", 90: "E", 180: "S", 270: "W"}
+
+    line(img, (cx - half, base), (cx + half, base), k, 1)
+    first = int(math.floor((heading - span) / 10.0)) * 10
+    for deg in range(first, int(math.ceil(heading + span)) + 10, 10):
+        x = int(round(cx + (deg - heading) * px_per_deg))
+        if abs(x - cx) > half:
+            continue
+        major = deg % 30 == 0
+        line(img, (x, base), (x, base - int((14 if major else 7) * k)), k, 2 if major else 1)
+        if major and abs(x - cx) > 40 * k:  # keep labels clear of the centre box
+            d = deg % 360
+            label = names.get(d, "%d" % d)
+            text(img, label, (x, base - int(20 * k)), (0.75 if d in names else 0.55) * k,
+                 anchor="center")
+
+    # Pointer and the current value.
+    tri = np.array([(cx, base + int(2 * k)), (cx - int(7 * k), base + int(12 * k)),
+                    (cx + int(7 * k), base + int(12 * k))], np.int32)
+    cv2.fillPoly(img, [tri], WHITE)
+    cv2.polylines(img, [tri], True, BLACK, max(1, int(k)), cv2.LINE_AA)
+    bw, bh, by = int(36 * k), int(16 * k), base + int(30 * k)
+    cv2.rectangle(img, (cx - bw, by - bh), (cx + bw, by + bh), BLACK, -1)
+    cv2.rectangle(img, (cx - bw, by - bh), (cx + bw, by + bh), WHITE, max(1, int(2 * k)))
+    text(img, "%03d" % (int(round(heading)) % 360), (cx, by + int(10 * k)), 0.8 * k,
+         anchor="center")
+
+
+def draw_sticks(img, sticks, k):
+    """Betaflight-style stick overlay, Mode 2: left box throttle (vertical) and yaw, right box
+    pitch and roll. `sticks` is (yaw, throttle, roll, pitch) in [-1, 1] or None."""
+    h, w = img.shape[:2]
+    size, gap = int(76 * k), int(28 * k)
+    y0 = h - int(18 * k) - size
+    lefts = (w // 2 - gap // 2 - size, w // 2 + gap // 2)
+    dots = ((sticks[0], sticks[1]), (sticks[2], sticks[3])) if sticks else (None, None)
+    for x0, dot in zip(lefts, dots):
+        cv2.rectangle(img, (x0, y0), (x0 + size, y0 + size), BLACK, max(3, int(4 * k)))
+        cv2.rectangle(img, (x0, y0), (x0 + size, y0 + size), WHITE, max(1, int(2 * k)))
+        mx, my = x0 + size // 2, y0 + size // 2
+        cv2.line(img, (mx, y0 + int(6 * k)), (mx, y0 + size - int(6 * k)), (150, 150, 150), 1)
+        cv2.line(img, (x0 + int(6 * k), my), (x0 + size - int(6 * k), my), (150, 150, 150), 1)
+        if dot is not None:
+            r = (size // 2) - int(7 * k)
+            p = (int(mx + dot[0] * r), int(my - dot[1] * r))
+            cv2.circle(img, p, max(3, int(6 * k)), BLACK, -1, cv2.LINE_AA)
+            cv2.circle(img, p, max(2, int(4 * k)), WHITE, -1, cv2.LINE_AA)
+
+
+def draw_osd(img, tel, cam):
+    h, w = img.shape[:2]
+    k = h / 720.0                      # layout designed at 720 px height
+    sc, pad = 0.9 * k, int(24 * k)
+    top, bottom = int(48 * k), h - int(28 * k)
+
+    cx, cy, r = w // 2, h // 2, int(14 * k)   # small centre cross
+    for p, q in (((cx - 2 * r, cy), (cx - r // 2, cy)), ((cx + r // 2, cy), (cx + 2 * r, cy)),
+                 ((cx, cy - r), (cx, cy - r // 3))):
+        line(img, p, q, k)
+
+    if tel is None:
+        return
+    d = tel.snapshot()
+    if not d["link"]:
+        text(img, "NO TELEMETRY", (w // 2, top), sc, (0, 0, 255), "center")
+        return
+    if d["attitude"]:
+        roll, pitch, yaw = d["attitude"]
+        draw_horizon(img, roll, pitch, *cam, k)
+        draw_heading_tape(img, math.degrees(yaw) % 360.0, k)
+    draw_sticks(img, d["sticks"], k)
+    text(img, d.get("mode", "?"), (pad, top), sc)
+    if "volt" in d:
+        text(img, "%.1fV" % d["volt"], (w - pad, top), sc, anchor="right")
+    if "alt" in d:
+        text(img, "ALT %.1fm" % d["alt"], (pad, bottom), sc)
+    if "throttle" in d:
+        text(img, "THR %d%%" % d["throttle"], (pad, bottom - int(44 * k)), sc)
+    if "speed" in d:
+        text(img, "%.0f km/h" % (d["speed"] * 3.6), (w - pad, bottom), sc, anchor="right")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--topic", default="/fpv/camera/image")
+    ap.add_argument("--mavlink", default="udpin:127.0.0.1:14552",
+                    help="MAVLink source for the OSD, or 'none'")
+    ap.add_argument("--size", default="960x720", help="initial window size WxH")
+    ap.add_argument("--cam-hfov", type=float, default=110.0,
+                    help="camera horizontal FOV, deg (as in models/fpv_quad/model.sdf)")
+    ap.add_argument("--cam-tilt", type=float, default=30.0,
+                    help="camera uptilt, deg (as in models/fpv_quad/model.sdf)")
+    ap.add_argument("--fullscreen", action="store_true")
+    ap.add_argument("--snapshot", metavar="PNG",
+                    help="save one composed frame after 3 s of video (for tests and docs)")
+    ap.add_argument("--exit-after", type=float, metavar="SEC", help="quit after SEC seconds")
+    args = ap.parse_args()
+
+    cam = (math.radians(args.cam_hfov), math.radians(args.cam_tilt))
+    frames = FrameSource(args.topic)
+    tel = None
+    if args.mavlink != "none":
+        tel = Telemetry(args.mavlink)
+        tel.start()
+
+    win_w, win_h = (int(v) for v in args.size.split("x"))
+    cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(WINDOW, win_w, win_h)
+    if args.fullscreen:
+        cv2.setWindowProperty(WINDOW, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+
+    show_osd, last_seq = True, 0
+    started, first_frame_t = time.time(), None
+    canvas = None
+    while True:
+        seq, msg = frames.latest()
+        if seq != last_seq and msg is not None:
+            now = time.time()
+            last_seq = seq
+            first_frame_t = first_frame_t or now
+            rgb = np.frombuffer(msg.data, dtype=np.uint8).reshape(msg.height, msg.width, 3)
+            # Draw the OSD at window resolution so text stays sharp when the window grows.
+            _, _, ww, wh = cv2.getWindowImageRect(WINDOW)
+            if ww <= 0 or wh <= 0:
+                ww, wh = win_w, win_h
+            scale = min(ww / msg.width, wh / msg.height)
+            size = (max(1, int(msg.width * scale)), max(1, int(msg.height * scale)))
+            canvas = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), size,
+                                interpolation=cv2.INTER_LINEAR)
+            if show_osd:
+                draw_osd(canvas, tel, cam)
+            cv2.imshow(WINDOW, canvas)
+            if args.snapshot and now - first_frame_t > 3.0:
+                cv2.imwrite(args.snapshot, canvas)
+                print("snapshot saved:", args.snapshot, flush=True)
+                args.snapshot = None
+        elif canvas is None:
+            wait = np.zeros((win_h, win_w, 3), np.uint8)
+            text(wait, "waiting for " + args.topic, (win_w // 2, win_h // 2), 0.8, anchor="center")
+            cv2.imshow(WINDOW, wait)
+
+        key = cv2.waitKey(5) & 0xFF
+        if key in (ord("q"), 27):
+            break
+        if key == ord("f"):
+            full = cv2.getWindowProperty(WINDOW, cv2.WND_PROP_FULLSCREEN) == cv2.WINDOW_FULLSCREEN
+            cv2.setWindowProperty(WINDOW, cv2.WND_PROP_FULLSCREEN,
+                                  cv2.WINDOW_NORMAL if full else cv2.WINDOW_FULLSCREEN)
+        elif key == ord("o"):
+            show_osd = not show_osd
+        elif key == ord("s") and canvas is not None:
+            os.makedirs(SHOT_DIR, exist_ok=True)
+            path = os.path.join(SHOT_DIR, time.strftime("fpv_%Y%m%d_%H%M%S.png"))
+            cv2.imwrite(path, canvas)
+            print("screenshot:", path, flush=True)
+        if cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+            break      # window closed with the mouse
+        if args.exit_after and time.time() - started > args.exit_after:
+            break
+    cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()

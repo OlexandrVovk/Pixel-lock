@@ -80,6 +80,24 @@
         <material><ambient>0.5 0.5 0.55 1</ambient><diffuse>0.6 0.6 0.65 1</diffuse></material>
       </visual>
 
+      <!-- FPV camera: 4:3, ~110 deg horizontal FOV, tilted up 30 deg like a freestyle build.
+           Pinhole on purpose: Gazebo's wide-angle camera renders 6 views per frame, too heavy
+           for CPU rendering. Topics: /fpv/camera/image, /fpv/camera/camera_info. -->
+      <sensor name="fpv_camera" type="camera">
+        <pose degrees="true">0.052 0 0.002 0 -30 0</pose>
+        <always_on>1</always_on>
+        <update_rate>60</update_rate>
+        <topic>/fpv/camera/image</topic>
+        <camera name="fpv">
+          <!-- All visuals except flag bit 1 (the rotors): solid props in the corners of the
+               image would only clutter the view and the CV input. -->
+          <visibility_mask>4294967293</visibility_mask>
+          <horizontal_fov>1.92</horizontal_fov>
+          <image><width>640</width><height>480</height><format>R8G8B8</format></image>
+          <clip><near>0.02</near><far>400</far></clip>
+        </camera>
+      </sensor>
+
       <!-- IMU rotated 180 deg about x: measures in FRD, the body frame ArduPilot expects. -->
       <sensor name="imu_sensor" type="imu">
         <pose degrees="true">0 0 0 180 0 0</pose>
@@ -96,10 +114,12 @@
         <inertia><ixx>1e-6</ixx><ixy>0</ixy><ixz>0</ixz><iyy>1e-6</iyy><iyz>0</iyz><izz>2e-6</izz></inertia>
       </inertial>
       <visual name="blade">
+        <visibility_flags>2</visibility_flags>
         <geometry><box><size>0.127 0.011 0.002</size></box></geometry>
         <material><ambient>0.8 0.1 0.1 1</ambient><diffuse>0.9 0.1 0.1 1</diffuse></material>
       </visual>
       <visual name="disk">
+        <visibility_flags>2</visibility_flags>
         <geometry><cylinder><radius>0.0635</radius><length>0.001</length></cylinder></geometry>
         <material><ambient>0.9 0.1 0.1 0.2</ambient><diffuse>0.9 0.1 0.1 0.2</diffuse></material>
         <transparency>0.8</transparency>
@@ -112,10 +132,12 @@
         <inertia><ixx>1e-6</ixx><ixy>0</ixy><ixz>0</ixz><iyy>1e-6</iyy><iyz>0</iyz><izz>2e-6</izz></inertia>
       </inertial>
       <visual name="blade">
+        <visibility_flags>2</visibility_flags>
         <geometry><box><size>0.127 0.011 0.002</size></box></geometry>
         <material><ambient>0.05 0.05 0.05 1</ambient><diffuse>0.1 0.1 0.1 1</diffuse></material>
       </visual>
       <visual name="disk">
+        <visibility_flags>2</visibility_flags>
         <geometry><cylinder><radius>0.0635</radius><length>0.001</length></cylinder></geometry>
         <material><ambient>0.1 0.1 0.1 0.2</ambient><diffuse>0.1 0.1 0.1 0.2</diffuse></material>
         <transparency>0.8</transparency>
@@ -128,10 +150,12 @@
         <inertia><ixx>1e-6</ixx><ixy>0</ixy><ixz>0</ixz><iyy>1e-6</iyy><iyz>0</iyz><izz>2e-6</izz></inertia>
       </inertial>
       <visual name="blade">
+        <visibility_flags>2</visibility_flags>
         <geometry><box><size>0.127 0.011 0.002</size></box></geometry>
         <material><ambient>0.8 0.1 0.1 1</ambient><diffuse>0.9 0.1 0.1 1</diffuse></material>
       </visual>
       <visual name="disk">
+        <visibility_flags>2</visibility_flags>
         <geometry><cylinder><radius>0.0635</radius><length>0.001</length></cylinder></geometry>
         <material><ambient>0.9 0.1 0.1 0.2</ambient><diffuse>0.9 0.1 0.1 0.2</diffuse></material>
         <transparency>0.8</transparency>
@@ -144,10 +168,12 @@
         <inertia><ixx>1e-6</ixx><ixy>0</ixy><ixz>0</ixz><iyy>1e-6</iyy><iyz>0</iyz><izz>2e-6</izz></inertia>
       </inertial>
       <visual name="blade">
+        <visibility_flags>2</visibility_flags>
         <geometry><box><size>0.127 0.011 0.002</size></box></geometry>
         <material><ambient>0.05 0.05 0.05 1</ambient><diffuse>0.1 0.1 0.1 1</diffuse></material>
       </visual>
       <visual name="disk">
+        <visibility_flags>2</visibility_flags>
         <geometry><cylinder><radius>0.0635</radius><length>0.001</length></cylinder></geometry>
         <material><ambient>0.1 0.1 0.1 0.2</ambient><diffuse>0.1 0.1 0.1 0.2</diffuse></material>
         <transparency>0.8</transparency>

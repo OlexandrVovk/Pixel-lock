@@ -7,7 +7,9 @@
 #   --world FILE     world SDF, looked up in GZ_SIM_RESOURCE_PATH   (overrides the preset)
 #   --frame NAME     sim_vehicle.py frame                           (overrides the preset)
 #   --params FILE    extra ArduPilot param file, can repeat         (added to the preset's)
-#   --headless       Gazebo server only, no GUI window
+#   --view MODE      fpv: FPV camera window with OSD, Gazebo without GUI (default for fpv)
+#                    gazebo: Gazebo GUI (default for iris) | both | none
+#   --headless       same as --view none
 #   --wipe           wipe SITL eeprom so default params are reloaded
 #   --no-console     plain MAVProxy prompt, no console/map windows
 #
@@ -22,7 +24,7 @@ PRESET=fpv
 WORLD=""
 FRAME=""
 PARAM_FILES=()
-HEADLESS=0
+VIEW=""
 WIPE=0
 CONSOLE=1
 EXTRA=()
@@ -33,20 +35,25 @@ while (($#)); do
         --world)      WORLD=$2; shift 2 ;;
         --frame)      FRAME=$2; shift 2 ;;
         --params)     PARAM_FILES+=("$(realpath "$2")"); shift 2 ;;
-        --headless)   HEADLESS=1; shift ;;
+        --view)       VIEW=$2; shift 2 ;;
+        --headless)   VIEW=none; shift ;;
         --wipe)       WIPE=1; shift ;;
         --no-console) CONSOLE=0; shift ;;
         --)           shift; EXTRA=("$@"); break ;;
-        -h|--help)    sed -n '2,17p' "$0"; exit 0 ;;
+        -h|--help)    sed -n '2,19p' "$0"; exit 0 ;;
         *)            echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
     esac
 done
 
 case $PRESET in
-    fpv)  : "${WORLD:=fpv_field.sdf}";   : "${FRAME:=quad}"
+    fpv)  : "${WORLD:=fpv_field.sdf}";   : "${FRAME:=quad}";        : "${VIEW:=fpv}"
           PARAM_FILES=("$FPVSIM_ROOT/config/fpv_quad.parm" "${PARAM_FILES[@]}") ;;
-    iris) : "${WORLD:=iris_runway.sdf}"; : "${FRAME:=gazebo-iris}" ;;
+    iris) : "${WORLD:=iris_runway.sdf}"; : "${FRAME:=gazebo-iris}"; : "${VIEW:=gazebo}" ;;
     *)    echo "unknown preset: $PRESET (fpv | iris)" >&2; exit 2 ;;
+esac
+case $VIEW in
+    fpv|gazebo|both|none) ;;
+    *) echo "unknown view: $VIEW (fpv | gazebo | both | none)" >&2; exit 2 ;;
 esac
 SITL_DIR=$FPVSIM_STATE/sitl-$PRESET
 
@@ -70,8 +77,12 @@ WORLD_NAME=$(grep -oP '<world\s+name="\K[^"]+' "$WORLD_PATH" | head -1)
 
 GZ_LOG=$FPVSIM_STATE/logs/gz.log
 
-gz_args=(sim -r -v3 "$WORLD_PATH")
-((HEADLESS)) && gz_args=(sim -s -r -v3 "$WORLD_PATH")
+# Gazebo's own GUI renders the whole 3D scene, which on CPU rendering costs as much as the FPV
+# camera itself: only start it when asked for.
+case $VIEW in
+    gazebo|both) gz_args=(sim -r -v3 "$WORLD_PATH") ;;
+    *)           gz_args=(sim -s -r -v3 "$WORLD_PATH") ;;
+esac
 
 # Own session (SID = GZ_PID). gz forks its server and GUI into separate process groups
 # (setpgid), so a group kill misses them, but they stay in this session.
@@ -83,6 +94,7 @@ cleanup() {
     # The terminal may already be gone (window closed, tmux killed): a failing echo must not
     # abort cleanup under `set -e` and leave Gazebo running.
     set +e
+    [[ -n ${VIEWER_PID:-} ]] && kill "$VIEWER_PID" 2>/dev/null
     if pgrep -s "$GZ_PID" >/dev/null; then
         echo "stopping Gazebo..." 2>/dev/null
         # The gz launcher stops its children itself on INT (and escalates to KILL); give it time.
@@ -109,6 +121,15 @@ sv_args=(-v ArduCopter -f "$FRAME" --model JSON -N --use-dir "$SITL_DIR")
 ((WIPE)) && sv_args+=(-w)
 ((CONSOLE)) && sv_args+=(--console --map)
 for p in "${PARAM_FILES[@]}"; do sv_args+=("--add-param-file=$p"); done
+
+# FPV view: camera straight from Gazebo, OSD from a MAVLink stream MAVProxy forwards to 14552.
+if [[ $VIEW == fpv || $VIEW == both ]]; then
+    python "$FPVSIM_ROOT/tools/fpv_view.py" >"$FPVSIM_STATE/logs/fpv_view.log" 2>&1 &
+    VIEWER_PID=$!
+    # MAVProxy requests telemetry at 4 Hz by default: too choppy for roll/pitch on the OSD.
+    sv_args+=(--out=127.0.0.1:14552 --mavproxy-args=--streamrate=20)
+    echo "FPV view: keys f fullscreen, o OSD, s screenshot, q close; log: $FPVSIM_STATE/logs/fpv_view.log"
+fi
 
 # ArduCopter runs in the background with output in a log, not in an extra terminal window.
 : >"$FPVSIM_STATE/logs/arducopter.log"

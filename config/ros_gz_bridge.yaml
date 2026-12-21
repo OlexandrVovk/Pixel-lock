@@ -1,0 +1,22 @@
+# ros_gz_bridge config: FPV camera and simulation clock from Gazebo to ROS 2 (Jazzy).
+# Used by scripts/ros_bridge.sh. lazy: the bridge only subscribes in Gazebo while a ROS node listens.
+- ros_topic_name: "/fpv/image_raw"
+  gz_topic_name: "/fpv/camera/image"
+  ros_type_name: "sensor_msgs/msg/Image"
+  gz_type_name: "gz.msgs.Image"
+  direction: GZ_TO_ROS
+  lazy: true
+
+- ros_topic_name: "/fpv/camera_info"
+  gz_topic_name: "/fpv/camera/camera_info"
+  ros_type_name: "sensor_msgs/msg/CameraInfo"
+  gz_type_name: "gz.msgs.CameraInfo"
+  direction: GZ_TO_ROS
+  lazy: true
+
+# Simulation time, for nodes run with use_sim_time:=true (image stamps are in sim time).
+- ros_topic_name: "/clock"
+  gz_topic_name: "/world/fpv_field/clock"
+  ros_type_name: "rosgraph_msgs/msg/Clock"
+  gz_type_name: "gz.msgs.Clock"
+  direction: GZ_TO_ROS

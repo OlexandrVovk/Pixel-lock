@@ -20,10 +20,11 @@ All paths can be overridden with `ARDUPILOT_HOME`, `ARDUPILOT_GAZEBO_HOME`, `FPV
 
 ```bash
 cd /mnt/c/pixel-lock
-./scripts/sim.sh              # FPV quad in fpv_field: Gazebo (GUI) + ArduCopter SITL + MAVProxy
-./scripts/sim.sh --wipe       # same, after editing config/fpv_quad.parm (reloads default params)
-./scripts/sim.sh --preset iris   # stock ArduPilot iris in iris_runway, for comparison
-./scripts/sim.sh --help       # also: --world, --frame, --params, --headless, --no-console
+./scripts/sim.sh                # FPV quad in fpv_field: FPV camera window + ArduCopter SITL + MAVProxy
+./scripts/sim.sh --wipe         # same, after editing config/fpv_quad.parm (reloads default params)
+./scripts/sim.sh --view gazebo  # Gazebo's 3D GUI instead of the FPV window (also: both, none)
+./scripts/sim.sh --preset iris  # stock ArduPilot iris in iris_runway, for comparison
+./scripts/sim.sh --help         # also: --world, --frame, --params, --headless, --no-console
 ```
 
 `sim.sh` builds the project's Gazebo plugins (`plugins/`) into `~/.fpvsim/build` on every start;
@@ -37,6 +38,42 @@ this is incremental and takes about a second when nothing changed.
 - **Ground station on Windows:** MAVProxy forwards MAVLink to the Windows host IP on UDP `14550`, so
   QGroundControl / Mission Planner pick up the vehicle automatically.
 - For a manual shell with the same environment: `source scripts/env.sh`.
+
+## FPV view
+
+With `--view fpv` (the default for the FPV quad) Gazebo runs without its GUI and
+`tools/fpv_view.py` shows the drone's camera: 640x480 at 60 frames/s, ~110 deg horizontal FOV,
+tilted up 30 deg, with a Betaflight-style OSD from a MAVLink stream MAVProxy forwards to UDP
+14552: flight mode, battery, a scrolling heading tape, artificial horizon, stick positions (two
+boxes, Mode 2: throttle/yaw left, pitch/roll right; channels follow `RCMAP_*`), throttle,
+altitude and ground speed. The horizon line is projected through the camera model (FOV, 30 deg uptilt), so it
+lies on the real horizon in the video; if you change the camera in `models/fpv_quad/model.sdf`,
+pass `--cam-hfov`/`--cam-tilt` to `tools/fpv_view.py`. In this mode `sim.sh` raises MAVProxy's
+telemetry rate from 4 to 20 Hz so the horizon moves smoothly.
+
+Keys in the FPV window: `f` fullscreen, `o` OSD on/off, `s` screenshot (`~/.fpvsim/screenshots`),
+`q`/`Esc` close the window (the simulation keeps running).
+
+![FPV view with OSD](docs/img/stage3_fpv_view_osd.png)
+
+## Camera in ROS 2
+
+In a second terminal, while the simulation runs:
+
+```bash
+./scripts/ros_bridge.sh                                     # gz -> ROS 2 Jazzy bridge
+ros2 run rqt_image_view rqt_image_view /fpv/image_raw       # quick look
+```
+
+| ROS 2 topic | Type | Notes |
+|---|---|---|
+| `/fpv/image_raw` | `sensor_msgs/Image` | `rgb8`, 640x480, up to 60 Hz, stamped in sim time |
+| `/fpv/camera_info` | `sensor_msgs/CameraInfo` | pinhole, fx = fy = 224, cx 320, cy 240, no distortion |
+| `/clock` | `rosgraph_msgs/Clock` | for nodes with `use_sim_time:=true` |
+
+The image `frame_id` is `fpv_quad/base_link/fpv_camera`, a Gazebo frame (x forward, z up), not a
+ROS optical frame (z forward); rotate accordingly if you need 3D geometry. Image and camera info
+topics are bridged lazily: nothing is copied until a ROS node subscribes.
 
 ## FPV quad model
 
@@ -63,7 +100,9 @@ Verified headless: 10 m takeoff in 8 s, stable hover, 30 deg attitude steps with
 
 ## Rendering
 
-Rendering runs on the **CPU** (llvmpipe) by default. GPU rendering (Intel Arc via WSLg D3D12) is
+Rendering runs on the **CPU** (llvmpipe) by default. That is enough for the FPV camera at
+640x480 / 60 frames/s in real time as long as Gazebo's own 3D GUI is off (`--view fpv`); the GUI
+renders the whole scene a second time. GPU rendering (Intel Arc via WSLg D3D12) is
 opt-in: `FPVSIM_GPU=1 ./scripts/sim.sh`. **Caution:** on this laptop, running the Gazebo GUI with
 D3D12 hard-froze Windows; do not enable it until the Intel graphics driver has been updated.
 
@@ -71,6 +110,6 @@ D3D12 hard-froze Windows; do not enable it until the Intel graphics driver has b
 
 1. ✅ Environment and launch scripts (stock iris in the `iris_runway` world)
 2. ✅ 5" FPV quad model + ArduCopter parameters
-3. FPV camera: pilot view window + ROS 2 `/fpv/image_raw`
+3. ✅ FPV camera: pilot view window + ROS 2 `/fpv/image_raw`
 4. RadioMaster TX12 transmitter (USB) → UDP → SITL
 5. World with gates and targets for CV
