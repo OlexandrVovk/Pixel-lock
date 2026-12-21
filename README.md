@@ -2,6 +2,8 @@
 
 FPV simulator: Gazebo Harmonic + ArduCopter SITL in WSL (Ubuntu 24.04).
 
+The story of how it was built (decisions, dead ends, measurements): [docs/devlog.md](docs/devlog.md).
+
 ## Requirements (inside WSL)
 
 | Component | Location | Notes |
