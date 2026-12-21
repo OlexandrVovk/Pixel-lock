@@ -1,0 +1,6 @@
+# Everything here runs inside WSL: keep LF line endings regardless of core.autocrlf.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.dae binary
+*.stl binary

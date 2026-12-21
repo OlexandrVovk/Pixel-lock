@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+# SITL state and logs live in ~/.fpvsim (WSL), but guard against local runs too
+eeprom.bin
+logs/
+terrain/
+mav.parm
+mav.tlog*
