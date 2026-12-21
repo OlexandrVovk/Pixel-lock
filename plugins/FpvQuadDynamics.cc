@@ -14,6 +14,9 @@
 // Rotor joints are only spun for visuals (w / visual_slowdown). All forces are applied to the
 // base link, whose centre of mass must be at its origin.
 //
+// Reset: a message on /model/<model>/reset (gz.msgs.Empty) puts the vehicle back at the pose it
+// was spawned at, level and at rest, motors stopped (tools/reset_flight.py, key r in the FPV view).
+//
 // SDF (all values optional except <motor>):
 //   <base_link>base_link</base_link>
 //   <air_density>1.225</air_density>                     kg/m^3
@@ -37,6 +40,7 @@
 //   </motor>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <memory>
@@ -49,11 +53,15 @@
 #include <gz/math/Pose3.hh>
 #include <gz/math/Vector3.hh>
 #include <gz/msgs/double.pb.h>
+#include <gz/msgs/empty.pb.h>
 #include <gz/plugin/Register.hh>
 #include <gz/sim/Link.hh>
 #include <gz/sim/Model.hh>
 #include <gz/sim/System.hh>
+#include <gz/sim/Util.hh>
+#include <gz/sim/components/AngularVelocityCmd.hh>
 #include <gz/sim/components/JointVelocityCmd.hh>
+#include <gz/sim/components/LinearVelocityCmd.hh>
 #include <gz/transport/Node.hh>
 #include <sdf/Element.hh>
 
@@ -88,6 +96,8 @@ public:
       gzerr << "[FpvQuadDynamics] must be attached to a model\n";
       return;
     }
+    this->model = model;
+    this->spawnPose = gz::sim::worldPose(_entity, _ecm);
 
     auto sdf = _sdf->Clone();
     const auto linkName = sdf->Get<std::string>("base_link", "base_link").first;
@@ -147,6 +157,11 @@ public:
         gzerr << "[FpvQuadDynamics] cannot subscribe to " << this->motors[i].topic << "\n";
     }
 
+    const std::string resetTopic = "/model/" + model.Name(_ecm) + "/reset";
+    std::function<void(const gz::msgs::Empty &)> resetCb =
+        [this](const gz::msgs::Empty &) { this->resetRequested = true; };
+    this->node.Subscribe(resetTopic, resetCb);
+
     gzmsg << "[FpvQuadDynamics] " << this->motors.size() << " motors, max "
           << this->maxOmega << " rad/s, static thrust "
           << this->kT * this->maxOmega * this->maxOmega << " N per motor\n";
@@ -161,6 +176,37 @@ public:
     const double dt = std::chrono::duration<double>(_info.dt).count();
     if (dt <= 0.0)
       return;
+
+    // Reset: hold the spawn pose at rest for a few steps (contacts and residual motion settle),
+    // with the motors stopped.
+    if (this->resetRequested.exchange(false))
+    {
+      this->resetSteps = 50;
+      this->releaseAfterReset = true;
+      gzmsg << "[FpvQuadDynamics] reset to spawn pose" << std::endl;
+    }
+    if (this->resetSteps > 0)
+    {
+      --this->resetSteps;
+      this->model.SetWorldPoseCmd(_ecm, this->spawnPose);
+      this->link.SetLinearVelocity(_ecm, Vector3d::Zero);
+      this->link.SetAngularVelocity(_ecm, Vector3d::Zero);
+      for (auto &m : this->motors)
+      {
+        m.omega = 0.0;
+        if (m.joint != gz::sim::kNullEntity)
+          this->SetJointVelocity(_ecm, m.joint, 0.0);
+      }
+      return;
+    }
+    if (this->releaseAfterReset)
+    {
+      // The velocity commands are components that stay on the link and keep pinning it at
+      // zero velocity until removed (despite "current time step" in the API docs).
+      _ecm.RemoveComponent<gz::sim::components::LinearVelocityCmd>(this->link.Entity());
+      _ecm.RemoveComponent<gz::sim::components::AngularVelocityCmd>(this->link.Entity());
+      this->releaseAfterReset = false;
+    }
 
     const auto pose = this->link.WorldPose(_ecm);
     const auto linVel = this->link.WorldLinearVelocity(_ecm);
@@ -234,7 +280,12 @@ private:
       _ecm.CreateComponent(_joint, gz::sim::components::JointVelocityCmd({_vel}));
   }
 
+  gz::sim::Model model;
   gz::sim::Link link;
+  gz::math::Pose3d spawnPose;
+  std::atomic<bool> resetRequested{false};
+  int resetSteps{0};
+  bool releaseAfterReset{false};
   gz::transport::Node node;
   std::mutex mutex;
   std::vector<Motor> motors;

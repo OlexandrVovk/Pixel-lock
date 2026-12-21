@@ -6,18 +6,24 @@ from a MAVLink stream (MAVProxy forwards one to udp 14552 when sim.sh starts the
 flight mode, armed state, heading tape, artificial horizon, stick positions (Betaflight-style
 overlay, Mode 2), throttle, altitude and ground speed.
 
-Keys: q / Esc quit, f fullscreen, o OSD on/off, s screenshot (~/.fpvsim/screenshots).
+Keys: q / Esc quit, f fullscreen, o OSD on/off, s screenshot (~/.fpvsim/screenshots),
+      r restart the flight (quad back on the pad, ArduPilot rebooted; see tools/reset_flight.py).
 """
 import argparse
 import math
 import os
+import sys
 import threading
 import time
 
 import cv2
 import numpy as np
+from gz.msgs10.empty_pb2 import Empty
 from gz.msgs10.image_pb2 import Image
 from gz.transport13 import Node
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from reset_flight import RESET_TOPIC, needs_reboot, prearm_ok, start_reset  # noqa: E402
 
 WINDOW = "FPV"
 SHOT_DIR = os.path.expanduser("~/.fpvsim/screenshots")
@@ -48,6 +54,7 @@ class Telemetry(threading.Thread):
     """Listens to a MAVLink stream and keeps what the OSD shows."""
 
     RCMAP = ("RCMAP_ROLL", "RCMAP_PITCH", "RCMAP_THROTTLE", "RCMAP_YAW")
+    PARAMS = RCMAP + ("AHRS_EKF_TYPE",)      # fetched once from the vehicle
 
     def __init__(self, url):
         super().__init__(daemon=True)
@@ -62,20 +69,37 @@ class Telemetry(threading.Thread):
         self.rcmap = {"RCMAP_ROLL": 1, "RCMAP_PITCH": 2, "RCMAP_THROTTLE": 3, "RCMAP_YAW": 4}
         self.rcmap_got = set()
         self.rcmap_asked = 0.0
+        self.vehicle = None                  # (sysid, compid) of the autopilot
+        self.reset_node = Node()
+        self.reset_pub = self.reset_node.advertise(RESET_TOPIC, Empty)
+        self.reset_wanted = False
+        self.reset_t = None                  # when the last reset started, until ready again
+        self.reset_rebooted = False
+        self.ahrs_type = None                # decides whether a reset needs a reboot
+        self.reset_min_age = 3.0
 
     def run(self):
         mav = self.mavutil.mavlink
         while True:
-            msg = self.conn.recv_match(blocking=True, timeout=1.0)
+            if self.reset_wanted and self.vehicle:
+                self.reset_wanted = False
+                reboot = needs_reboot(self.ahrs_type)
+                start_reset(self.conn.mav, *self.vehicle, self.reset_pub, reboot)
+                self.reset_t, self.reset_rebooted = time.time(), not reboot
+                self.reset_min_age = 3.0 if reboot else 1.5
+            msg = self.conn.recv_match(blocking=True, timeout=0.2)
             if msg is None:
+                if self.reset_t:
+                    self.reset_rebooted = True   # silence after the reboot command
                 continue
             t = msg.get_type()
             if t == "HEARTBEAT" and msg.type != mav.MAV_TYPE_GCS:
+                self.vehicle = (msg.get_srcSystem(), msg.get_srcComponent())
                 self.data["mode"] = self.mavutil.mode_string_v10(msg)
                 self.data["armed"] = bool(msg.base_mode & mav.MAV_MODE_FLAG_SAFETY_ARMED)
                 self.last_hb = time.time()
-                if len(self.rcmap_got) < 4 and time.time() - self.rcmap_asked > 10:
-                    self.ask_rcmap(msg.get_srcSystem(), msg.get_srcComponent())
+                if len(self.rcmap_got) < len(self.PARAMS) and time.time() - self.rcmap_asked > 10:
+                    self.ask_params(msg.get_srcSystem(), msg.get_srcComponent())
             elif t == "VFR_HUD":
                 self.data["speed"] = msg.groundspeed
             elif t == "ATTITUDE":
@@ -83,16 +107,26 @@ class Telemetry(threading.Thread):
                             msg.rollspeed, msg.pitchspeed, msg.yawspeed)
             elif t == "RC_CHANNELS":
                 self.rc = [getattr(msg, "chan%d_raw" % i) for i in range(1, 19)]
-            elif t == "PARAM_VALUE" and msg.param_id in self.RCMAP:
-                self.rcmap[msg.param_id] = int(msg.param_value)
+            elif t == "PARAM_VALUE" and msg.param_id in self.PARAMS:
+                if msg.param_id == "AHRS_EKF_TYPE":
+                    self.ahrs_type = int(msg.param_value)
+                else:
+                    self.rcmap[msg.param_id] = int(msg.param_value)
                 self.rcmap_got.add(msg.param_id)
             elif t == "GLOBAL_POSITION_INT":
                 self.data["alt"] = msg.relative_alt / 1000.0
+            elif (t == "SYS_STATUS" and self.reset_t and self.reset_rebooted
+                  and time.time() - self.reset_t > self.reset_min_age and prearm_ok(msg)):
+                self.reset_t = None              # rebooted and ready to arm again
 
-    def ask_rcmap(self, sysid, compid):
-        """Ask which RC channel carries each stick (the user may remap channels in stage 4)."""
+    def request_reset(self):
+        """Restart the flight (runs in the telemetry thread, which owns the MAVLink link)."""
+        self.reset_wanted = True
+
+    def ask_params(self, sysid, compid):
+        """Which RC channel carries each stick (channels may be remapped), and the AHRS source."""
         self.rcmap_asked = time.time()
-        for name in self.RCMAP:
+        for name in self.PARAMS:
             self.conn.mav.param_request_read_send(sysid, compid, name.encode(), -1)
 
     def snapshot(self):
@@ -102,6 +136,7 @@ class Telemetry(threading.Thread):
         d["sticks"] = self.sticks()
         d["rxloss"] = self.rx_loss()
         d["throttle"] = self.throttle_stick()
+        d["resetting"] = self.reset_t is not None and time.time() - self.reset_t < 60
         return d
 
     def throttle_stick(self):
@@ -279,6 +314,8 @@ def draw_osd(img, tel, cam):
     if tel is None:
         return
     d = tel.snapshot()
+    if d["resetting"]:
+        text(img, "RESETTING", (w // 2, int(200 * k)), 1.2 * k, (0, 220, 255), "center")
     if not d["link"]:
         text(img, "NO TELEMETRY", (w // 2, top), sc, (0, 0, 255), "center")
         return
@@ -369,6 +406,9 @@ def main():
                                   cv2.WINDOW_NORMAL if full else cv2.WINDOW_FULLSCREEN)
         elif key == ord("o"):
             show_osd = not show_osd
+        elif key == ord("r") and tel is not None:
+            tel.request_reset()
+            print("flight reset requested", flush=True)
         elif key == ord("s") and canvas is not None:
             os.makedirs(SHOT_DIR, exist_ok=True)
             path = os.path.join(SHOT_DIR, time.strftime("fpv_%Y%m%d_%H%M%S.png"))

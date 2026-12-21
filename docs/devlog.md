@@ -584,3 +584,178 @@ the top-right corner: `DISARMED` in white, `ARMED` in red.
   `ARMED` and the textured ground at low altitude.
 - The incident is worth telling honestly: a helper process killing the pilot's session is
   exactly the kind of failure people hit when automating around a human in the loop.
+
+---
+
+## Stage 5: A world worth flying in (2026-12-21)
+
+### Goal
+
+Fill the empty field with everything at once: a race course for the pilot, obstacles and scenery
+(forest, village, power line), targets for computer vision (parked and moving vehicles, a
+pedestrian, fiducial markers), and a horizon.
+
+![World map](img/world_map.png)
+
+### Approach: generate it
+
+Hand-placing hundreds of objects in SDF does not scale, and pulling models from online
+libraries brings licences, inconsistent styles and heavy meshes into a CPU-rendered scene. So the
+whole world comes from one script, `tools/make_world.py` (~900 lines):
+
+- **A tiny mesh builder**: boxes, cylinders between two points, cones, low-poly ellipsoids,
+  gable roofs, double-sided polygons; flat normals for a clean low-poly look; written out as
+  OBJ + MTL.
+- **Textures drawn with OpenCV**: facades with windows (plaster, brick, concrete, barn planks),
+  roof tiles and corrugated metal, asphalt with lane markings, a parking lot with bays, gate
+  number panels, ArUco and AprilTag images (`cv2.aruco`).
+- **One static model per area, one mesh per material**: the course, the forest (200 trees) or
+  the whole village are each a handful of draw calls. The entire world is ~27,000 triangles.
+- **Collisions as simple primitives**: tree trunks and crowns as cylinders, walls and roofs as
+  boxes, every wire segment as a thin cylinder. Flying into a tree or a power line ends the flight.
+- **Deterministic**: fixed seed, so regenerating produces the same files, and the layout lives in
+  a few constants at the top (gate list, area rectangles).
+- It also draws the top-down map above, from the same layout data.
+
+### Moving targets
+
+A second small Gazebo system, `plugins/PathFollower.cc` (~100 lines), moves a model along a
+closed polyline at constant speed, facing the direction of travel, by commanding its world pose
+every step. The generator writes the paths: a road loop with rounded U-turns for two cars
+(12 and 9 m/s), a lemniscate for an SUV in the field (7 m/s), and a loop around the parking lot
+for a pedestrian (1.4 m/s). They are kinematic and have no collisions: targets for tracking,
+not obstacles.
+
+### Checking it without flying: a photo world
+
+Before involving the drone, a test world with the same content and seven static cameras (course,
+forest, village, parking, markers, hills, the SUV) rendered one frame each, Gazebo only, no SITL.
+That made the review quick and caught real problems:
+
+- **The fiducials had to be checked by a detector, not by eye.** OBJ texture coordinates and image
+  rows are easy to get mirrored, and a mirrored ArUco does not decode. Running
+  `cv2.aruco.ArucoDetector` on the rendered frame returned ids 7 (ground pad) and 3 (upright
+  board): orientation correct.
+- The SUV was green on green grass; for a CV target it became black.
+- Generator bugs found by reading before running: hill polygons wound clockwise (normals pointing
+  down), the hurdle bar 7.5 cm too high, and window rows not aligned with floors (a sliver of the
+  next window row at the top of every wall).
+
+### Small rendering details
+
+- Roads are raised 7-9 cm and the camera's near clip moved from 0.02 to 0.05 m: with a 1500 m far
+  clip, depth precision far away is coarse, and flat decals right on the ground would flicker.
+- Ogre2 warned that the FPV camera's visibility mask (`0xFFFFFFFD`, used to hide the props) set two
+  bits the backend reserves; `0x3FFFFFFD` does the same without the warning.
+
+### Results: flying the tour
+
+A GUIDED tour (headless, with the quad) over the course, the forest edge, the village, the
+parking lot and back:
+
+| Stop | Camera | Real-time factor |
+|---|---|---|
+| Course, 6 m | 57 frames/s | 1.00 |
+| Forest edge, 12 m | 60 frames/s | 1.00 |
+| Village, 15 m | 60 frames/s | 1.00 |
+| Parking, 12 m | 60 frames/s | 1.00 |
+| Home, 8 m | 60 frames/s | 1.00 |
+
+The fuller world cost essentially nothing on CPU rendering. Moving targets confirmed moving
+(the red car covered ~32 m between two pose queries, the pedestrian walked at ~1.4 m/s).
+
+After the stage 4 incident, every automated test now starts by checking for a running simulation
+and refuses to start if the user's own session is up.
+
+### Notes for the article
+
+- The world map (`docs/img/world_map.png`) as the opening picture of the "world" section.
+- A strip of the seven photo-world views; FPV screenshots from the course and over the village.
+- "Generate, don't place": a few hundred lines of Python for a consistent, licence-free,
+  CPU-friendly world, and why one mesh per material matters for llvmpipe.
+- The detector-as-test trick for fiducials.
+
+---
+
+## Restarting a flight, and what ArduPilot actually flies on (2026-12-21)
+
+### Goal
+
+A quick way to start over after a crash (or any time): the quad back on the launch pad without
+restarting the simulation. Key `r` in the FPV window, or `tools/reset_flight.py`.
+
+### First design: disarm, teleport, reboot
+
+- Force-disarm through MAVLink (`MAV_CMD_COMPONENT_ARM_DISARM` with the 21196 "force" value).
+- `FpvQuadDynamics` remembers the pose it was spawned at and listens on `/model/fpv_quad/reset`:
+  for 50 physics steps it commands that pose, zero linear and angular velocity and stopped motors.
+- Reboot ArduPilot (`MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN`), so that its EKF, which could not explain
+  a jump in position and an upside-down quad suddenly level, starts clean on the pad. In SITL a
+  reboot is an `execv` of the same binary, and the source shows it deliberately drops the wipe flag
+  ("don't wipe params on reboot"), so parameters survive.
+- The OSD shows `RESETTING` until ArduPilot reports ready to arm.
+
+### A bug the first test did not catch
+
+The first test reset the quad mid-air and after a simulated crash, then printed "take-off after
+reset OK". It printed that unconditionally. Reading the numbers: after the reset the quad rose to
+7 cm, not 5 m. ArduPilot was commanding 47 % on the motors and the motor topic carried it, so the
+forces were there, but the quad did not move.
+
+Cause: `Link::SetLinearVelocity` / `SetAngularVelocity`. The API docs say a velocity command applies
+"for the current time step", but it is a component on the link and the physics system keeps
+applying it every step until it is removed. The reset pinned the quad at zero velocity forever.
+Removing `LinearVelocityCmd` / `AngularVelocityCmd` after the hold fixed it, and the test now
+checks the altitude instead of announcing success.
+
+### Why 25 seconds?
+
+The reset worked but took ~25 s until ArduPilot was ready again. Timestamping ArduPilot's messages
+during a reboot:
+
+| t | Event |
+|---|---|
+| 2 s | ArduPilot restarted |
+| 5 s | "ArduPilot Ready" |
+| 8 s | EKF3 tilt and yaw alignment |
+| 12 s | GPS detected (after probing baud rates) |
+| 23 s | EKF3 origin set: exactly 10 s after GPS |
+| 27 s | ready to arm |
+
+The 10 s are hard-coded in EKF3 (`calcGpsGoodToAlign`: "continuous period of 10s without fail
+required"); disabling the EKF's GPS checks (`EK3_GPS_CHECK 0`) gained only 2 s.
+
+### The surprise: ArduPilot was not flying on its EKF
+
+To see whether the reboot was needed at all, the same reset ran without it, logging ArduPilot's
+attitude and position estimate against the truth. The estimate followed the teleport instantly:
+within 0.5 s it read level at the pad, even straight from upside down. A real EKF cannot do
+that. The parameter list explained it: `AHRS_EKF_TYPE = 10`, the simulator's true state.
+
+Nothing in our parameter files sets that, and ArduPilot's default is 3 (EKF3). The source did:
+ArduPilot's JSON backend switches the default to 10 when the simulator says it does not provide
+time sync, with the comment "otherwise EKF is likely to diverge". And the `ArduPilotPlugin`
+block in our model, copied from ArduPilot's stock Gazebo iris, sets `<no_time_sync>1`. So every
+flight so far, the iris included, ran its controllers on ground truth, with EKF3 running in the
+background.
+
+For piloting and camera work this makes no difference. For anything involving state estimation
+(GPS loss, visual positioning, sensor noise) it would, and it is now written in the README.
+
+### Final design
+
+The reset reads `AHRS_EKF_TYPE`. With the simulator's state (10) it skips the reboot: ready to arm
+in **2 s**. With a real EKF it reboots as before (~25 s). Both paths were tested end to end (mid-air
+via the script, upside-down crash via the viewer's code path, then a take-off to 5 m each time).
+
+### Open question
+
+Switch to a real EKF3 (`no_time_sync 0`, `AHRS_EKF_TYPE 3`) and see whether it stays converged
+with this Gazebo setup: more realistic, at the price of a slower reset.
+
+### Notes for the article
+
+- "Docs say one step, code says forever": the velocity-command component.
+- "A test that prints OK is not a test."
+- The AHRS finding is worth a paragraph of its own: a default inherited from an example
+  configuration silently changes what the autopilot flies on.

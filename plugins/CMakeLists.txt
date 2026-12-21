@@ -17,3 +17,9 @@ target_link_libraries(FpvQuadDynamics PRIVATE
   gz-sim8::gz-sim8
   gz-plugin2::register
   gz-transport13::gz-transport13)
+
+add_library(PathFollower SHARED PathFollower.cc)
+target_compile_options(PathFollower PRIVATE -Wall -Wextra)
+target_link_libraries(PathFollower PRIVATE
+  gz-sim8::gz-sim8
+  gz-plugin2::register)

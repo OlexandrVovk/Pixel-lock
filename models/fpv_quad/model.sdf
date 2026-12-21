@@ -90,11 +90,12 @@
         <topic>/fpv/camera/image</topic>
         <camera name="fpv">
           <!-- All visuals except flag bit 1 (the rotors): solid props in the corners of the
-               image would only clutter the view and the CV input. -->
-          <visibility_mask>4294967293</visibility_mask>
+               image would only clutter the view and the CV input. 0x3FFFFFFD: the two top bits
+               are reserved by the ogre2 backend. -->
+          <visibility_mask>1073741821</visibility_mask>
           <horizontal_fov>1.92</horizontal_fov>
           <image><width>640</width><height>480</height><format>R8G8B8</format></image>
-          <clip><near>0.02</near><far>1500</far></clip>
+          <clip><near>0.05</near><far>1500</far></clip>
         </camera>
       </sensor>
 
