@@ -28,7 +28,7 @@ _fpvsim_prepend() {  # _fpvsim_prepend VAR dir...  (prepend, skip dirs already p
     done
     export "$var=$cur"
 }
-_fpvsim_prepend GZ_SIM_SYSTEM_PLUGIN_PATH "$ARDUPILOT_GAZEBO_HOME/build"
+_fpvsim_prepend GZ_SIM_SYSTEM_PLUGIN_PATH "$ARDUPILOT_GAZEBO_HOME/build" "$FPVSIM_STATE/build/plugins"
 _fpvsim_prepend GZ_SIM_RESOURCE_PATH \
     "$ARDUPILOT_GAZEBO_HOME/worlds" "$ARDUPILOT_GAZEBO_HOME/models" \
     "$FPVSIM_ROOT/worlds" "$FPVSIM_ROOT/models"

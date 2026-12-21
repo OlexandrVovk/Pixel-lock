@@ -3,21 +3,24 @@
 #
 #   scripts/sim.sh [options] [-- extra sim_vehicle.py args]
 #
-#   --world FILE     world SDF, looked up in GZ_SIM_RESOURCE_PATH   (default: iris_runway.sdf)
-#   --frame NAME     sim_vehicle.py frame                           (default: gazebo-iris)
-#   --params FILE    extra ArduPilot param file, can repeat
+#   --preset NAME    fpv: FPV quad in fpv_field (default) | iris: stock iris in iris_runway
+#   --world FILE     world SDF, looked up in GZ_SIM_RESOURCE_PATH   (overrides the preset)
+#   --frame NAME     sim_vehicle.py frame                           (overrides the preset)
+#   --params FILE    extra ArduPilot param file, can repeat         (added to the preset's)
 #   --headless       Gazebo server only, no GUI window
 #   --wipe           wipe SITL eeprom so default params are reloaded
 #   --no-console     plain MAVProxy prompt, no console/map windows
 #
-# Ctrl+C or quitting MAVProxy stops everything. Logs: $FPVSIM_STATE/logs, SITL state: $FPVSIM_STATE/sitl.
+# Ctrl+C or closing the terminal stops everything. Logs: $FPVSIM_STATE/logs,
+# SITL state (eeprom, flight logs) per preset: $FPVSIM_STATE/sitl-<preset>.
 set -euo pipefail
 
 # shellcheck source=env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 
-WORLD=iris_runway.sdf
-FRAME=gazebo-iris
+PRESET=fpv
+WORLD=""
+FRAME=""
 PARAM_FILES=()
 HEADLESS=0
 WIPE=0
@@ -26,6 +29,7 @@ EXTRA=()
 
 while (($#)); do
     case $1 in
+        --preset)     PRESET=$2; shift 2 ;;
         --world)      WORLD=$2; shift 2 ;;
         --frame)      FRAME=$2; shift 2 ;;
         --params)     PARAM_FILES+=("$(realpath "$2")"); shift 2 ;;
@@ -33,10 +37,25 @@ while (($#)); do
         --wipe)       WIPE=1; shift ;;
         --no-console) CONSOLE=0; shift ;;
         --)           shift; EXTRA=("$@"); break ;;
-        -h|--help)    sed -n '2,15p' "$0"; exit 0 ;;
+        -h|--help)    sed -n '2,17p' "$0"; exit 0 ;;
         *)            echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
     esac
 done
+
+case $PRESET in
+    fpv)  : "${WORLD:=fpv_field.sdf}";   : "${FRAME:=quad}"
+          PARAM_FILES=("$FPVSIM_ROOT/config/fpv_quad.parm" "${PARAM_FILES[@]}") ;;
+    iris) : "${WORLD:=iris_runway.sdf}"; : "${FRAME:=gazebo-iris}" ;;
+    *)    echo "unknown preset: $PRESET (fpv | iris)" >&2; exit 2 ;;
+esac
+SITL_DIR=$FPVSIM_STATE/sitl-$PRESET
+
+mkdir -p "$FPVSIM_STATE/logs" "$SITL_DIR"
+
+# Our Gazebo plugins (incremental build, quick when nothing changed).
+if ! "$FPVSIM_ROOT/scripts/build_plugins.sh" >"$FPVSIM_STATE/logs/build.log" 2>&1; then
+    echo "plugin build failed:" >&2; tail -30 "$FPVSIM_STATE/logs/build.log" >&2; exit 1
+fi
 
 # Resolve the world file to read its <world name>, which names the gz topics.
 WORLD_PATH=""
@@ -49,7 +68,6 @@ fi
 [[ -n $WORLD_PATH ]] || { echo "world not found: $WORLD" >&2; exit 1; }
 WORLD_NAME=$(grep -oP '<world\s+name="\K[^"]+' "$WORLD_PATH" | head -1)
 
-mkdir -p "$FPVSIM_STATE/logs" "$FPVSIM_STATE/sitl"
 GZ_LOG=$FPVSIM_STATE/logs/gz.log
 
 gz_args=(sim -r -v3 "$WORLD_PATH")
@@ -87,7 +105,7 @@ done
 ((i < 90)) || { echo "Gazebo did not come up in 90 s, see $GZ_LOG" >&2; exit 1; }
 echo "Gazebo is up (${i}s)"
 
-sv_args=(-v ArduCopter -f "$FRAME" --model JSON -N --use-dir "$FPVSIM_STATE/sitl")
+sv_args=(-v ArduCopter -f "$FRAME" --model JSON -N --use-dir "$SITL_DIR")
 ((WIPE)) && sv_args+=(-w)
 ((CONSOLE)) && sv_args+=(--console --map)
 for p in "${PARAM_FILES[@]}"; do sv_args+=("--add-param-file=$p"); done
@@ -97,5 +115,5 @@ for p in "${PARAM_FILES[@]}"; do sv_args+=("--add-param-file=$p"); done
 export SITL_RITW_TERMINAL="bash $FPVSIM_ROOT/scripts/sitl_bg.sh"
 echo "ArduCopter log: $FPVSIM_STATE/logs/arducopter.log"
 
-cd "$FPVSIM_STATE/sitl"
+cd "$SITL_DIR"
 python "$ARDUPILOT_HOME/Tools/autotest/sim_vehicle.py" "${sv_args[@]}" "${EXTRA[@]}"

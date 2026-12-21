@@ -18,17 +18,46 @@ All paths can be overridden with `ARDUPILOT_HOME`, `ARDUPILOT_GAZEBO_HOME`, `FPV
 
 ```bash
 cd /mnt/c/pixel-lock
-./scripts/sim.sh              # Gazebo (GUI) + ArduCopter SITL + MAVProxy with console and map
-./scripts/sim.sh --help       # options: --world, --frame, --params, --headless, --wipe, --no-console
+./scripts/sim.sh              # FPV quad in fpv_field: Gazebo (GUI) + ArduCopter SITL + MAVProxy
+./scripts/sim.sh --wipe       # same, after editing config/fpv_quad.parm (reloads default params)
+./scripts/sim.sh --preset iris   # stock ArduPilot iris in iris_runway, for comparison
+./scripts/sim.sh --help       # also: --world, --frame, --params, --headless, --no-console
 ```
+
+`sim.sh` builds the project's Gazebo plugins (`plugins/`) into `~/.fpvsim/build` on every start;
+this is incremental and takes about a second when nothing changed.
 
 - **Stopping:** `Ctrl+C` in the MAVProxy terminal, or just close the terminal. The script shuts down
   Gazebo and ArduCopter itself. (MAVProxy 1.8's `exit` command is disabled by default.)
-- **Logs:** `~/.fpvsim/logs/gz.log`, `~/.fpvsim/logs/arducopter.log`. SITL state (eeprom, flight logs):
-  `~/.fpvsim/sitl`. `--wipe` resets parameters to their defaults.
+- **Logs:** `~/.fpvsim/logs/` (`gz.log`, `arducopter.log`, `build.log`). SITL state per preset
+  (eeprom, dataflash `.BIN` flight logs): `~/.fpvsim/sitl-fpv`, `~/.fpvsim/sitl-iris`.
+  Parameters stored in eeprom take precedence over the param files: use `--wipe` after editing them.
 - **Ground station on Windows:** MAVProxy forwards MAVLink to the Windows host IP on UDP `14550`, so
   QGroundControl / Mission Planner pick up the vehicle automatically.
 - For a manual shell with the same environment: `source scripts/env.sh`.
+
+## FPV quad model
+
+`models/fpv_quad` is a generic 5" freestyle quad: X frame, 225 mm, 650 g, 5.1x4.3" props on 6S,
+~1.3 kgf static thrust per motor (thrust-to-weight ~8, hover at ~35 % rotor speed).
+
+Flight physics come from our own Gazebo system, `plugins/FpvQuadDynamics.cc`, instead of the
+LiftDrag-on-blades approach of the stock iris. That approach only works with slow rotors (the
+physics step is 1 ms), which exaggerates climb and forward-flight effects several times over;
+fine for a slow iris, wrong for an FPV quad. FpvQuadDynamics models per motor:
+
+- ESC/motor response: first-order lag (20 ms up, 30 ms down) with an acceleration limit;
+- thrust `k_T * w^2`, reduced as axial airflow approaches the prop's pitch speed, which limits
+  climb rate and top speed (~140 km/h) realistically;
+- yaw reaction from prop drag torque and from motor spin-up;
+- rotor H-drag, airframe drag per body axis, light angular damping.
+
+ArduPilotPlugin relays the motor outputs (control type `COMMAND`, throttle 0..1 per motor) and
+keeps lock-step with SITL. All physical constants are in `models/fpv_quad/model.sdf`, ArduCopter
+tuning is in `config/fpv_quad.parm` (rate PIDs, ACRO rates, air-mode, motor thrust curve).
+
+Verified headless: 10 m takeoff in 8 s, stable hover, 30 deg attitude steps without overshoot,
+10 m/s cruise at 19 deg pitch, 360 deg/s roll tracked within ~30 ms (one full roll costs ~4 m).
 
 ## Rendering
 
@@ -39,7 +68,7 @@ D3D12 hard-froze Windows; do not enable it until the Intel graphics driver has b
 ## Stages
 
 1. ✅ Environment and launch scripts (stock iris in the `iris_runway` world)
-2. 5" FPV quad model + ArduCopter parameters
+2. ✅ 5" FPV quad model + ArduCopter parameters
 3. FPV camera: pilot view window + ROS 2 `/fpv/image_raw`
 4. RadioMaster TX12 transmitter (USB) → UDP → SITL
 5. World with gates and targets for CV

@@ -6,3 +6,4 @@ logs/
 terrain/
 mav.parm
 mav.tlog*
+.idea/

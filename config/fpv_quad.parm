@@ -1,0 +1,56 @@
+# ArduCopter 4.7 parameters for models/fpv_quad (generic 5" 6S FPV quad, ~650 g).
+# Loaded as defaults on top of Tools/autotest/default_params/copter.parm. Values already stored
+# in SITL eeprom win over defaults: run `scripts/sim.sh --wipe` after editing this file.
+
+# Frame: quad X, motor order and spin as in the model.
+FRAME_CLASS      1
+FRAME_TYPE       1
+
+# Motors. ArduPilotPlugin maps PWM 1000..2000 to throttle 0..1, FpvQuadDynamics makes rotor
+# speed linear in throttle and thrust quadratic in rotor speed: fully quadratic thrust curve.
+MOT_PWM_MIN      1000
+MOT_PWM_MAX      2000
+MOT_THST_EXPO    1.0
+MOT_SPIN_ARM     0.06
+MOT_SPIN_MIN     0.08
+MOT_SPIN_MAX     0.95
+MOT_THST_HOVER   0.125
+MOT_HOVER_LEARN  2
+MOT_SPOOL_TIME   0.25
+
+# Gyro / rate filtering. SITL sensors are noise-free, so filters can sit high.
+INS_GYRO_FILTER  60
+
+# Rate controllers (roll/pitch authority ~1270 rad/s^2 per unit output, 20 ms motor lag).
+ATC_RAT_RLL_P    0.04
+ATC_RAT_RLL_I    0.04
+ATC_RAT_RLL_D    0.001
+ATC_RAT_RLL_FLTD 40
+ATC_RAT_RLL_FLTT 40
+ATC_RAT_PIT_P    0.045
+ATC_RAT_PIT_I    0.045
+ATC_RAT_PIT_D    0.0012
+ATC_RAT_PIT_FLTD 40
+ATC_RAT_PIT_FLTT 40
+ATC_RAT_YAW_P    0.15
+ATC_RAT_YAW_I    0.015
+ATC_RAT_YAW_FLTE 5
+
+# Attitude / input shaping: fast, FPV-like response. 1800 deg/s^2 is the top of the documented
+# range (and what 4.7 uses when the limit is 0); the airframe itself could do far more.
+ATC_ACC_R_MAX    1800
+ATC_ACC_P_MAX    1800
+ATC_ACC_Y_MAX    720
+ATC_ANGLE_MAX    60
+ATC_INPUT_TC     0.1
+
+# ACRO: freestyle rates, air-mode, no self-levelling.
+ACRO_RP_RATE     600
+ACRO_RP_EXPO     0.3
+ACRO_Y_RATE      360
+ACRO_Y_EXPO      0.2
+ACRO_TRAINER     0
+ACRO_OPTIONS     1
+
+# Logging: Copter default plus ATTITUDE_FAST (RATE/ATT at loop rate) for tuning analysis.
+LOG_BITMASK      180223
