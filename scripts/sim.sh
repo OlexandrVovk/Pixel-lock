@@ -15,6 +15,7 @@
 #   --wipe           wipe SITL eeprom so default params are reloaded
 #   --no-console     plain MAVProxy prompt, no console/map windows
 #   --cam WxH        FPV camera resolution, e.g. 1280x720 or 1920x1080 (default: the model's 640x480)
+#   --gpu            render the camera on the GPU (WSLg D3D12, Ogre 1.x); not with the Gazebo GUI
 #
 # Ctrl+C or closing the terminal stops everything. Logs: $FPVSIM_STATE/logs,
 # SITL state (eeprom, flight logs) per preset: $FPVSIM_STATE/sitl-<preset>.
@@ -30,6 +31,7 @@ PARAM_FILES=()
 VIEW=""
 RC=""
 CAM=""
+GPU=${FPVSIM_GPU:-0}
 WIPE=0
 CONSOLE=1
 EXTRA=()
@@ -44,10 +46,11 @@ while (($#)); do
         --headless)   VIEW=none; shift ;;
         --rc)         RC=$2; shift 2 ;;
         --cam)        CAM=$2; shift 2 ;;
+        --gpu)        GPU=1; shift ;;
         --wipe)       WIPE=1; shift ;;
         --no-console) CONSOLE=0; shift ;;
         --)           shift; EXTRA=("$@"); break ;;
-        -h|--help)    sed -n '2,22p' "$0"; exit 0 ;;
+        -h|--help)    sed -n '2,23p' "$0"; exit 0 ;;
         *)            echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
     esac
 done
@@ -66,6 +69,17 @@ case $RC in
     tx|mavproxy) ;;
     *) echo "unknown rc source: $RC (tx | mavproxy)" >&2; exit 2 ;;
 esac
+# GPU rendering through WSLg's D3D12 driver. The Gazebo GUI on d3d12 hard-froze this laptop
+# (Intel Arc 140T) once, so the GPU is only used for the server-side camera, never the GUI.
+if [[ $GPU == 1 ]]; then
+    if [[ $VIEW == gazebo || $VIEW == both ]]; then
+        echo "--gpu is only for the camera: the Gazebo GUI on d3d12 froze this machine. Use --view fpv|none." >&2
+        exit 2
+    fi
+    export GALLIUM_DRIVER=d3d12
+else
+    unset GALLIUM_DRIVER
+fi
 SITL_DIR=$FPVSIM_STATE/sitl-$PRESET
 
 # One simulation at a time: a second one would fight over the same ports, gz topics, logs and
@@ -112,6 +126,18 @@ fi
 [[ -n $WORLD_PATH ]] || { echo "world not found: $WORLD" >&2; exit 1; }
 WORLD_NAME=$(grep -oP '<world\s+name="\K[^"]+' "$WORLD_PATH" | head -1)
 
+# On d3d12, ogre2 crashes in the driver when it reads camera frames back (libd3d12core.so,
+# AsyncTextureTicket::downloadFromGpu); Ogre 1.x reads them back fine. Same world, other engine.
+if [[ $GPU == 1 ]]; then
+    mkdir -p "$OVERRIDE/worlds"
+    sed 's#<render_engine>ogre2</render_engine>#<render_engine>ogre</render_engine>#' \
+        "$WORLD_PATH" >"$OVERRIDE/worlds/$(basename "$WORLD_PATH")"
+    WORLD_PATH=$OVERRIDE/worlds/$(basename "$WORLD_PATH")
+    grep -q '<render_engine>ogre</render_engine>' "$WORLD_PATH" ||
+        echo "note: the world sets no ogre2 render engine, --gpu keeps its engine" >&2
+    echo "Rendering: GPU (d3d12, Ogre 1.x)"
+fi
+
 GZ_LOG=$FPVSIM_STATE/logs/gz.log
 
 # Gazebo's own GUI renders the whole 3D scene, which on CPU rendering costs as much as the FPV
@@ -135,10 +161,17 @@ cleanup() {
     [[ -n ${RELAY_PID:-} ]] && kill "$RELAY_PID" 2>/dev/null
     if pgrep -s "$GZ_PID" >/dev/null; then
         echo "stopping Gazebo..." 2>/dev/null
-        # The gz launcher stops its children itself on INT (and escalates to KILL); give it time.
-        kill -INT "$GZ_PID" 2>/dev/null || true
-        for _ in {1..60}; do pgrep -s "$GZ_PID" >/dev/null || break; sleep 0.25; done
-        pkill -KILL -s "$GZ_PID" 2>/dev/null || true
+        if [[ $GPU == 1 ]]; then
+            # On d3d12 the gz server segfaults in its orderly shutdown, and WSL then saves a
+            # ~600 MB crash dump to Windows (ulimit does not stop WSL's dump collector). The
+            # server has nothing to save here, so skip the shutdown: KILL never dumps core.
+            pkill -KILL -s "$GZ_PID" 2>/dev/null || true
+        else
+            # The gz launcher stops its children itself on INT (and escalates to KILL); give it time.
+            kill -INT "$GZ_PID" 2>/dev/null || true
+            for _ in {1..60}; do pgrep -s "$GZ_PID" >/dev/null || break; sleep 0.25; done
+            pkill -KILL -s "$GZ_PID" 2>/dev/null || true
+        fi
     fi
     # The SITL side: ArduCopter, sim_vehicle.py and MAVProxy, whose console and map processes
     # survive both Ctrl+C and a closed terminal (and an orphaned MAVProxy started with --sitl

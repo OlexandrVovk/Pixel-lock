@@ -11,8 +11,9 @@ export ARDUPILOT_GAZEBO_HOME="${ARDUPILOT_GAZEBO_HOME:-$HOME/ardupilot_gazebo}"
 export FPVSIM_VENV="${FPVSIM_VENV:-$HOME/venvs/sim}"                        # MAVProxy, pymavlink, empy
 export FPVSIM_STATE="${FPVSIM_STATE:-$HOME/.fpvsim}"                        # SITL eeprom, logs (Linux FS)
 
-# Rendering: CPU (llvmpipe) by default. GPU via WSLg D3D12 is opt-in (FPVSIM_GPU=1): on this
-# laptop (Intel Arc 140T) a Gazebo GUI run with d3d12 hard-froze Windows, so it is not the default.
+# Rendering: CPU (llvmpipe) by default. GPU via WSLg D3D12 is opt-in (FPVSIM_GPU=1, or
+# `sim.sh --gpu`, which also switches the camera to Ogre 1.x): on this laptop (Intel Arc 140T) a
+# Gazebo GUI run with d3d12 hard-froze Windows, so sim.sh never uses the GPU for the GUI.
 if [[ ${FPVSIM_GPU:-0} == 1 ]]; then
     export GALLIUM_DRIVER=d3d12
 else
