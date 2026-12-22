@@ -14,6 +14,7 @@
 #                    (default for fpv) | mavproxy: MAVProxy's RC (default for iris, scripts)
 #   --wipe           wipe SITL eeprom so default params are reloaded
 #   --no-console     plain MAVProxy prompt, no console/map windows
+#   --cam WxH        FPV camera resolution, e.g. 1280x720 or 1920x1080 (default: the model's 640x480)
 #
 # Ctrl+C or closing the terminal stops everything. Logs: $FPVSIM_STATE/logs,
 # SITL state (eeprom, flight logs) per preset: $FPVSIM_STATE/sitl-<preset>.
@@ -28,6 +29,7 @@ FRAME=""
 PARAM_FILES=()
 VIEW=""
 RC=""
+CAM=""
 WIPE=0
 CONSOLE=1
 EXTRA=()
@@ -41,10 +43,11 @@ while (($#)); do
         --view)       VIEW=$2; shift 2 ;;
         --headless)   VIEW=none; shift ;;
         --rc)         RC=$2; shift 2 ;;
+        --cam)        CAM=$2; shift 2 ;;
         --wipe)       WIPE=1; shift ;;
         --no-console) CONSOLE=0; shift ;;
         --)           shift; EXTRA=("$@"); break ;;
-        -h|--help)    sed -n '2,21p' "$0"; exit 0 ;;
+        -h|--help)    sed -n '2,22p' "$0"; exit 0 ;;
         *)            echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
     esac
 done
@@ -76,6 +79,22 @@ if [[ -n $busy ]]; then
 fi
 
 mkdir -p "$FPVSIM_STATE/logs" "$SITL_DIR"
+
+# Camera resolution: a copy of the quad model with another <image> size, found first on the
+# resource path. The repo's model stays as it is.
+OVERRIDE=$FPVSIM_STATE/override
+rm -rf "$OVERRIDE"
+if [[ -n $CAM ]]; then
+    [[ $CAM =~ ^([0-9]+)x([0-9]+)$ ]] || { echo "--cam wants WxH, e.g. 1920x1080" >&2; exit 2; }
+    mkdir -p "$OVERRIDE/fpv_quad"
+    cp "$FPVSIM_ROOT/models/fpv_quad/model.config" "$OVERRIDE/fpv_quad/"
+    sed -E "s#<image><width>[0-9]+</width><height>[0-9]+</height>#<image><width>${BASH_REMATCH[1]}</width><height>${BASH_REMATCH[2]}</height>#" \
+        "$FPVSIM_ROOT/models/fpv_quad/model.sdf" >"$OVERRIDE/fpv_quad/model.sdf"
+    grep -q "<width>${BASH_REMATCH[1]}</width>" "$OVERRIDE/fpv_quad/model.sdf" ||
+        { echo "could not set the camera resolution in the model" >&2; exit 1; }
+    export GZ_SIM_RESOURCE_PATH="$OVERRIDE:$GZ_SIM_RESOURCE_PATH"
+    echo "FPV camera: ${CAM}"
+fi
 
 # Our Gazebo plugins (incremental build, quick when nothing changed).
 if ! "$FPVSIM_ROOT/scripts/build_plugins.sh" >"$FPVSIM_STATE/logs/build.log" 2>&1; then
@@ -121,13 +140,16 @@ cleanup() {
         for _ in {1..60}; do pgrep -s "$GZ_PID" >/dev/null || break; sleep 0.25; done
         pkill -KILL -s "$GZ_PID" 2>/dev/null || true
     fi
-    # Normally sim_vehicle.py stops the vehicle itself; this catches the rest. Only our own
-    # instance: it runs in our SITL directory and in our terminal session (the launcher it was
-    # started from has exited, so it is no longer our descendant).
+    # The SITL side: ArduCopter, sim_vehicle.py and MAVProxy, whose console and map processes
+    # survive both Ctrl+C and a closed terminal (and an orphaned MAVProxy started with --sitl
+    # would keep sending RC to the next simulation). Only this run's processes: started in our
+    # SITL directory, in our terminal session, with one of those command lines. The vehicle is
+    # not our descendant any more (its launcher exits), hence no process-tree walk.
     local pid sid
     sid=$(ps -o sid= -p $$ | tr -d ' ')
-    for pid in $(pgrep -f "^$ARDUPILOT_HOME/build/sitl/bin/arducopter "); do
-        if [[ $(readlink "/proc/$pid/cwd") == "$SITL_DIR" && $(ps -o sid= -p "$pid" | tr -d ' ') == "$sid" ]]; then
+    for pid in $(pgrep -s "$sid" -f "arducopter|mavproxy|sim_vehicle"); do
+        [[ $pid == "$$" || $pid == "$PPID" ]] && continue
+        if [[ $(readlink "/proc/$pid/cwd") == "$SITL_DIR" ]]; then
             kill -KILL "$pid" 2>/dev/null
         fi
     done

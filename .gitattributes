@@ -4,3 +4,4 @@
 *.jpg binary
 *.dae binary
 *.stl binary
+*.onnx binary

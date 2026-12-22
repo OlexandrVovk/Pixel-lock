@@ -6,8 +6,14 @@ from a MAVLink stream (MAVProxy forwards one to udp 14552 when sim.sh starts the
 flight mode, armed state, heading tape, artificial horizon, stick positions (Betaflight-style
 overlay, Mode 2), throttle, altitude and ground speed.
 
+Target tracking, switch SB (channel 7): OFF; AIM shows the square capture box at the OSD crosshair,
+sized with the radio's slider on channel 11, or with + / - without it; TRACK captures what is
+inside it and follows it with the Vit+CSRT hybrid tracker (tools/target_tracker.py, cv/). Leaving
+TRACK stops it.
+
 Keys: q / Esc quit, f fullscreen, o OSD on/off, s screenshot (~/.fpvsim/screenshots),
-      r restart the flight (quad back on the pad, ArduPilot rebooted; see tools/reset_flight.py).
+      r restart the flight (see tools/reset_flight.py), t start/stop tracking (without the radio),
+      + / - capture box size.
 """
 import argparse
 import math
@@ -24,9 +30,20 @@ from gz.transport13 import Node
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from reset_flight import RESET_TOPIC, needs_reboot, prearm_ok, start_reset  # noqa: E402
+from target_tracker import TRACK_WIDTH, TargetTracker  # noqa: E402
 
 WINDOW = "FPV"
 ARM_CHANNEL = 5             # arm switch SF (RC5_OPTION 153 in config/fpv_quad.parm)
+TRACK_CHANNEL = 7           # tracking switch SB (tools/rc_bridge.py); ArduPilot ignores it
+BOX_CHANNEL = 11            # capture box size slider (tools/rc_bridge.py)
+BOX_MIN, BOX_MAX = 4, 30    # capture box side range, tracker pixels (640 px wide frame)
+
+
+def slider_px(pwm):
+    """1000..2000 us -> BOX_MIN..BOX_MAX px on a log scale: finer control at the small end.
+    Mid slider ~11 px."""
+    t = min(1.0, max(0.0, (pwm - 1000) / 1000.0))
+    return int(round(BOX_MIN * (BOX_MAX / BOX_MIN) ** t))
 SHOT_DIR = os.path.expanduser("~/.fpvsim/screenshots")
 
 
@@ -174,6 +191,22 @@ class Telemetry(threading.Thread):
         d["arm_refused"] = d["reason"] is not None and self.reason_kind == "Arm"
         d["flip_sf"] = self.sf_high_since is not None and time.time() - self.sf_high_since > 1.0
         return d
+
+    def track_switch(self):
+        """Stage of switch SB: "off" / "aim" / "track", None without RC data."""
+        if not self.rc or self.rc[TRACK_CHANNEL - 1] in (0, 65535):
+            return None
+        v = self.rc[TRACK_CHANNEL - 1]
+        return "track" if v > 1800 else ("aim" if v > 1200 else "off")
+
+    def box_slider(self):
+        """Square capture box (side, side) in tracker pixels from the slider, None without it."""
+        if not self.rc:
+            return None
+        v = self.rc[BOX_CHANNEL - 1]
+        if not 900 < v < 2100:
+            return None                      # 0: not calibrated in the bridge (or no radio)
+        return slider_px(v), slider_px(v)
 
     def throttle_stick(self):
         """Throttle stick position in percent, like Betaflight's OSD (not ArduPilot's output
@@ -336,6 +369,52 @@ def draw_sticks(img, sticks, k):
             cv2.circle(img, p, max(2, int(4 * k)), WHITE, -1, cv2.LINE_AA)
 
 
+TRACK_COLORS = {"vit": (60, 230, 60), "csrt-hold": (0, 215, 255), "REINIT-VIT<-CSRT": (40, 40, 255)}
+
+
+def draw_aim(img, box_px, frame_w):
+    """AIM stage: the box TRACK will capture, centred on the crosshair (corner brackets, no label).
+    box_px = (w, h) in tracker pixels of a frame_w wide frame."""
+    h, w = img.shape[:2]
+    k = h / 720.0
+    sx = w / frame_w
+    hw, hh = box_px[0] * sx / 2, box_px[1] * sx / 2
+    x0, y0, x1, y1 = int(w / 2 - hw), int(h / 2 - hh), int(w / 2 + hw), int(h / 2 + hh)
+    arm = max(6, int(min(x1 - x0, y1 - y0) / 4))
+    col = (255, 255, 0)
+    for (cx, cy), (dx, dy) in (((x0, y0), (1, 1)), ((x1, y0), (-1, 1)), ((x0, y1), (1, -1)),
+                               ((x1, y1), (-1, -1))):
+        for p, q in (((cx, cy), (cx + dx * arm, cy)), ((cx, cy), (cx, cy + dy * arm))):
+            cv2.line(img, p, q, BLACK, max(3, int(4 * k)), cv2.LINE_AA)
+            cv2.line(img, p, q, col, max(1, int(2 * k)), cv2.LINE_AA)
+
+
+def draw_track(img, snap):
+    """Tracked target: box coloured by tracker state, score, a line from the crosshair to it."""
+    h, w = img.shape[:2]
+    k = h / 720.0
+    status_y = h - int(112 * k)                  # above the stick boxes
+    if snap["error"]:
+        text(img, "TRACKER ERROR", (w // 2, status_y), 0.6 * k, (40, 40, 255), "center")
+        return
+    if not snap["active"] or not snap["result"]:
+        return
+    r, (fw, fh) = snap["result"]
+    sx, sy = w / fw, h / fh
+    x, y, bw, bh = r.box
+    p0, p1 = (int(x * sx), int(y * sy)), (int((x + bw) * sx), int((y + bh) * sy))
+    col = TRACK_COLORS.get(r.state, (255, 220, 0))
+    cv2.rectangle(img, p0, p1, BLACK, max(3, int(4 * k)), cv2.LINE_AA)
+    cv2.rectangle(img, p0, p1, col, max(1, int(2 * k)), cv2.LINE_AA)
+    centre = ((p0[0] + p1[0]) // 2, (p0[1] + p1[1]) // 2)
+    cv2.line(img, (w // 2, h // 2), centre, col, 1, cv2.LINE_AA)
+    label = "INIT" if r.score is None else "%.2f" % r.score
+    text(img, label, (p0[0], p0[1] - int(6 * k)), 0.5 * k, col)
+    state = {"vit": "TRACK", "csrt-hold": "TRACK HOLD", "REINIT-VIT<-CSRT": "TRACK REINIT"}
+    text(img, "%s  %.0f ms" % (state.get(r.state, r.state), snap["ms"]), (w // 2, status_y),
+         0.55 * k, col, "center")
+
+
 def draw_osd(img, tel, cam):
     h, w = img.shape[:2]
     k = h / 720.0                      # layout designed at 720 px height
@@ -391,7 +470,8 @@ def main():
     ap.add_argument("--topic", default="/fpv/camera/image")
     ap.add_argument("--mavlink", default="udpin:127.0.0.1:14552",
                     help="MAVLink source for the OSD, or 'none'")
-    ap.add_argument("--size", default="960x720", help="initial window size WxH")
+    ap.add_argument("--size", default="auto",
+                    help="initial window size WxH (auto: 720 px high, camera aspect ratio)")
     ap.add_argument("--cam-hfov", type=float, default=110.0,
                     help="camera horizontal FOV, deg (as in models/fpv_quad/model.sdf)")
     ap.add_argument("--cam-tilt", type=float, default=30.0,
@@ -399,44 +479,102 @@ def main():
     ap.add_argument("--fullscreen", action="store_true")
     ap.add_argument("--snapshot", metavar="PNG",
                     help="save one composed frame after 3 s of video (for tests and docs)")
+    ap.add_argument("--snapshot-every", type=float, metavar="SEC",
+                    help="with --snapshot PATTERN (e.g. shot_%%03d.png): save a frame every SEC")
     ap.add_argument("--exit-after", type=float, metavar="SEC", help="quit after SEC seconds")
+    ap.add_argument("--track-box", type=int, default=16,
+                    help="capture square side without the radio's slider, tracker pixels (640 px "
+                         "wide frame); + / - change it")
+    ap.add_argument("--track-step", type=int, default=2,
+                    help="track every N-th camera frame (60 Hz camera: 2 = 30 Hz)")
     args = ap.parse_args()
 
     cam = (math.radians(args.cam_hfov), math.radians(args.cam_tilt))
     frames = FrameSource(args.topic)
+    side = min(BOX_MAX, max(BOX_MIN, args.track_box))
+    tracker = TargetTracker(frames, box=(side, side), step=args.track_step)
+    tracker.start()
+    track_sw, aiming = None, False
     tel = None
     if args.mavlink != "none":
         tel = Telemetry(args.mavlink)
         tel.start()
 
-    win_w, win_h = (int(v) for v in args.size.split("x"))
+    sized = args.size != "auto"
+    win_w, win_h = (int(v) for v in args.size.split("x")) if sized else (960, 720)
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(WINDOW, win_w, win_h)
     if args.fullscreen:
         cv2.setWindowProperty(WINDOW, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
 
     show_osd, last_seq = True, 0
-    started, first_frame_t = time.time(), None
+    started, first_frame_t, last_shot = time.time(), None, -1
+    # Display performance, printed to the log every 10 s (logs/fpv_view.log when run by sim.sh).
+    perf = {"t": time.time(), "shown": 0, "seq0": 0, "draw": 0.0, "show": 0.0}
     canvas = None
+    view = None                  # (w, h) the frame is drawn at; follows real window resizes only
+    pending, pending_n = None, 0
     while True:
         seq, msg = frames.latest()
         if seq != last_seq and msg is not None:
             now = time.time()
             last_seq = seq
             first_frame_t = first_frame_t or now
+            if not sized:                                # match the camera's aspect ratio once
+                win_w, win_h = int(round(720 * msg.width / msg.height)), 720
+                cv2.resizeWindow(WINDOW, win_w, win_h)
+                sized, view = True, None
+            t_draw = time.perf_counter()
             rgb = np.frombuffer(msg.data, dtype=np.uint8).reshape(msg.height, msg.width, 3)
-            # Draw the OSD at window resolution so text stays sharp when the window grows.
+            # Draw the OSD at window resolution so text stays sharp when the window grows. The
+            # window's image rect depends on the image shown in it, so following it on every frame
+            # makes a feedback loop: 1175x661 -> a 1175x660 image -> rect 1175x660 -> 1173x660 ...
+            # and the whole picture jitters by a pixel or two. Only follow real resizes: more than
+            # 4 px, held for 5 frames.
             _, _, ww, wh = cv2.getWindowImageRect(WINDOW)
             if ww <= 0 or wh <= 0:
                 ww, wh = win_w, win_h
-            scale = min(ww / msg.width, wh / msg.height)
+            if view is None:
+                view = (ww, wh)
+            elif abs(ww - view[0]) > 4 or abs(wh - view[1]) > 4:
+                pending_n = pending_n + 1 if pending == (ww, wh) else 1
+                pending = (ww, wh)
+                if pending_n >= 5:
+                    view, pending, pending_n = pending, None, 0
+            else:
+                pending, pending_n = None, 0
+            scale = min(view[0] / msg.width, view[1] / msg.height)
             size = (max(1, int(msg.width * scale)), max(1, int(msg.height * scale)))
             canvas = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), size,
                                 interpolation=cv2.INTER_LINEAR)
             if show_osd:
                 draw_osd(canvas, tel, cam)
+                snap = tracker.snapshot()
+                if aiming and not snap["active"]:
+                    draw_aim(canvas, snap["box"], TRACK_WIDTH)
+                draw_track(canvas, snap)
+            if canvas.shape[:2] != perf.get("last_shape", canvas.shape[:2]):
+                perf["resizes"] = perf.get("resizes", 0) + 1
+            perf["last_shape"] = canvas.shape[:2]
+            t_show = time.perf_counter()
             cv2.imshow(WINDOW, canvas)
-            if args.snapshot and now - first_frame_t > 3.0:
+            perf["draw"] += t_show - t_draw
+            perf["show"] += time.perf_counter() - t_show
+            perf["shown"] += 1
+            if now - perf["t"] >= 10.0:
+                n, dt = perf["shown"], now - perf["t"]
+                print("display: %.1f fps shown of %.1f fps received, draw %.1f ms, imshow %.1f ms, "
+                      "canvas %dx%d, size changes %d" % (
+                          n / dt, (seq - perf["seq0"]) / dt, 1000 * perf["draw"] / n,
+                          1000 * perf["show"] / n, canvas.shape[1], canvas.shape[0],
+                          perf.get("resizes", 0)), flush=True)
+                perf.update(t=now, shown=0, seq0=seq, draw=0.0, show=0.0, resizes=0)
+            if args.snapshot and args.snapshot_every:
+                n = int((now - first_frame_t) / args.snapshot_every)
+                if n != last_shot:
+                    cv2.imwrite(args.snapshot % n, canvas)
+                    last_shot = n
+            elif args.snapshot and now - first_frame_t > 3.0:
                 cv2.imwrite(args.snapshot, canvas)
                 print("snapshot saved:", args.snapshot, flush=True)
                 args.snapshot = None
@@ -444,6 +582,20 @@ def main():
             wait = np.zeros((win_h, win_w, 3), np.uint8)
             text(wait, "waiting for " + args.topic, (win_w // 2, win_h // 2), 0.8, anchor="center")
             cv2.imshow(WINDOW, wait)
+
+        sw = tel.track_switch() if tel else None
+        if sw is not None:
+            # Act on SB transitions only: SB already in TRACK when the view starts captures nothing.
+            if track_sw is not None and sw != track_sw:
+                if sw == "track":
+                    tracker.start_tracking()
+                elif track_sw == "track":
+                    tracker.stop_tracking()
+            aiming = sw == "aim"
+            track_sw = sw
+        slider = tel.box_slider() if tel else None
+        if slider and not tracker.snapshot()["active"]:
+            tracker.box = slider                         # the radio's slider sets the capture box
 
         key = cv2.waitKey(5) & 0xFF
         if key in (ord("q"), 27):
@@ -454,6 +606,11 @@ def main():
                                   cv2.WINDOW_NORMAL if full else cv2.WINDOW_FULLSCREEN)
         elif key == ord("o"):
             show_osd = not show_osd
+        elif key in (ord("+"), ord("="), ord("-")) and not tracker.snapshot()["active"] and not slider:
+            side = min(BOX_MAX, max(BOX_MIN, tracker.box[0] + (2 if key != ord("-") else -2)))
+            tracker.box = (side, side)
+        elif key == ord("t"):
+            (tracker.stop_tracking if tracker.snapshot()["active"] else tracker.start_tracking)()
         elif key == ord("r") and tel is not None:
             tel.request_reset()
             print("flight reset requested", flush=True)

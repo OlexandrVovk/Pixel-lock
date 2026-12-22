@@ -822,3 +822,177 @@ Tested on a live SITL through the viewer's own telemetry code: quad tilted 80 de
 
 - The probe table above; "the obvious fix (disable the checks) also let it arm upside down".
 - Reading `accel_calibrated_ok_all()` as the turning point.
+
+---
+
+## Stage 6: Target tracking from the OSD (2026-12-22)
+
+### Goal
+
+The operator points the OSD crosshair at an object and flips a switch (SB); computer vision then
+follows the object and the OSD draws a box around it. The CV part existed already: a Vit+CSRT
+hybrid tracker (OpenCV's VitTrack network plus the CSRT correlation filter, with a rule that
+restarts Vit on CSRT's position when Vit's confidence stays low), delivered with an honest
+instructions file (`cv/AGENT_INSTRUCTIONS.md`) listing what was and was not verified.
+
+### Integration
+
+- **Model provenance.** The ONNX file's SHA-256 matches the LFS pointer of the official OpenCV Zoo
+  file on Hugging Face, byte for byte.
+- **OpenCV.** CSRT only exists in `opencv-contrib-python`. The tracker was validated on 4.10; the user
+  chose to stay on 5.x, so the simulator venv went from `opencv-python` 5.1 to
+  `opencv-contrib-python` 5.1 (the two must not be installed together).
+- **Switch.** SB on channel 7 (EdgeTX mixer `CH7 = SB`), learnt by `rc_bridge.py --calibrate track`
+  without redoing the whole calibration. Two positions, as the user chose: off, and capture a
+  fixed 40x40 px square at the crosshair. Only transitions count, so SB already in TRACK when the
+  view starts captures nothing. ArduPilot ignores the channel.
+- **Threading and rate.** `tools/target_tracker.py` runs the tracker in its own thread on every
+  second camera frame (30 Hz). The hybrid counts frames (3 low-confidence frames before a restart,
+  an 8-frame cooldown), so it gets a constant rate rather than "whenever it is free".
+- **OSD.** Box colour by tracker state (green Vit, yellow CSRT hold, red re-init), confidence, a line
+  from the crosshair to the target centre: the pixel offset a "pixel lock" guidance loop would
+  steer on later.
+
+Live test with the real FPV view: hovering 40 m north of the water tower, SB to TRACK captured the
+tank (confidence 0.90), a 20 deg yaw moved the tower across the image and the box followed (0.87),
+SB to OFF removed it. 11-18 ms per update next to Gazebo on the CPU.
+
+### Ground truth for free
+
+The tracker's own evidence was 127 hand-labelled frames from two clips (±10-15 px). A simulator
+can do better: the moving targets follow known paths, so `tools/track_eval.py` records a clip
+with a fixed camera that has the FPV camera's intrinsics, recomputes the target's pose at each
+frame's sim time exactly as `PathFollower` does, and projects the corners of its mesh bounds into
+the image. Overlaying those boxes on the frames showed them tight on the target, near and far,
+including when it is half out of the image. Three scenarios:
+
+| Scenario | Hybrid (40 px capture) | Vit alone | CSRT alone |
+|---|---|---|---|
+| `suv`: SUV doing figure eights 25-70 m away (18-58 px) | 807/807 locked, IoU 0.71 | 807/807, 0.71 | 807/807, 0.21 |
+| `suv_close`: closer, leaves the image for ~7 s | **259/752**, 0.20 | 620/752, 0.47 | 259/752, 0.08 |
+| `road`: red car passes parked look-alikes (one red) and a power pole | 141/141, 0.69 | 141/141, 0.69 | 141/141, 0.38 |
+
+("Locked" as in the instructions: box centre within the target's size of the true centre.)
+
+### What the numbers say
+
+- While the target stays in the image, everything holds it here, look-alikes and the pole included.
+  The hybrid's box equals Vit's (it is Vit's box while Vit is confident), and Vit alone is ~5x
+  cheaper (1.8 vs 9 ms).
+- `suv_close` reproduced a failure family the instructions warn about, through a different door.
+  When the SUV drives out of the image, CSRT collapses to a degenerate `(0, 0, 12, 12)` box in the
+  corner; the hybrid's rule then restarts Vit there every 8 frames (116 restarts), and when the SUV
+  comes back the hybrid sits in the corner for good. Vit alone, never restarted, kept its box at the
+  exit point and caught the SUV when it re-entered on the same side. None of the trackers reports
+  the target as lost.
+- Candidate fixes, not done yet: treat a degenerate or edge-clamped CSRT box as "no opinion" instead
+  of a restart target; a "LOST" state on the OSD after a run of restarts.
+
+### OpenCV 5.1 is not OpenCV 4.10
+
+The same frames through an isolated 4.10.0.84 venv (`~/.fpvsim/venv-cv410`), compared box by box:
+
+| | Identical boxes | Centre difference |
+|---|---|---|
+| CSRT | all frames, all scenarios | 0 |
+| Vit | from the 2nd frame on, almost none | median 0.7-2 px; up to 680 px where they diverge |
+
+In `suv_close` Vit alone holds the SUV 37.6 % of the time on 4.10 and 100 % on 5.1 (tight start);
+Vit also runs ~2x faster on 5.1. So VitTrack changed between the versions, consistent with the
+instructions' note about a scale computation change after 4.10. On these clips 5.1 is not worse,
+but the tracker's published numbers were measured on a different implementation and do not carry
+over as they are.
+
+### Notes for the article
+
+- "Ground truth for free": a simulator turns the most expensive part of tracker evaluation (hand
+  labelling) into a projection, and makes version comparisons frame-exact.
+- The live strip (capture, follow through a yaw, release) and the `suv_close` failure as a short video
+  (`track_eval.py run --video` writes one, ground truth in white).
+- The 4.10 vs 5.1 table: "the same API name is not the same tracker".
+
+### Follow-ups after the first flights with tracking (2026-12-22)
+
+**A three-position switch.** The user wanted an aiming step before tracking starts: SB now has OFF /
+AIM / TRACK (1000 / 1500 / 2000 us; `rc_bridge.py --calibrate track` learns the three positions,
+an old two-position calibration keeps working without AIM). In AIM the OSD shows the capture box
+at the crosshair as cyan corner brackets with its size; `+` / `-` resize it, because how tightly the
+box fits the target is what the tracker is most sensitive to. TRACK captures exactly that box.
+
+**"It feels like less than 30 fps."** Measured before changing anything, in a session like the
+user's (FPV window, MAVProxy console and map, hovering, tracking on and off):
+
+- WSL used 17 % (30 % with tracking) of its 16 CPUs; RTF 1.0; camera 60 frames/s; the FPV view drew
+  56-60 frames/s at ~1 ms per frame. On the Windows side the WSLg RDP client (`msrdc`) used ~0.8 core.
+- So neither the simulation nor the viewer was short of CPU, and GPU rendering (which froze the
+  laptop in stage 1, same driver still installed) would not have helped: it would only offload
+  Gazebo's ~2 cores.
+
+The user suspected the 640x480 camera and asked to try Full HD. A resolution sweep (`sim.sh --cam`,
+a copy of the quad model with another image size placed first on the resource path):
+
+| Camera | FPV window | Gazebo | RTF |
+|---|---|---|---|
+| 640x480 | 56-60 fps | ~2 cores | 1.0 |
+| 1280x720 | 54-57 fps | ~3.3 cores | 1.0 |
+| 1920x1080 | 39-47 fps | ~5 cores | stalls to 0.17-0.31 |
+
+Full HD on llvmpipe produces exactly the stutter the user described (the simulation nearly stops
+every few seconds, and the Python side cannot take 6 MB frames at 60 Hz). 1280x720 doubles the
+detail at almost the same smoothness. The tracker keeps working on frames scaled to 640 px wide,
+the width it was validated on.
+
+Open: if 720p still does not feel smooth, the remaining suspect is the path from WSL to the screen
+(WSLg is an RDP session); a viewer running natively on Windows would take it out of the loop.
+
+**The jitter was the window, not the drone.** The user then pinned it down: the whole FPV picture
+shook by 1-5 px all the time. Two candidates, checked separately:
+
+- The camera: hovering (GUIDED and ALT_HOLD with centred sticks), phase correlation between
+  consecutive FPV frames gave a median shift of 0.01 px (max 0.05 px). The quad is rock steady.
+- The window: the viewer drew each frame at the window's image size, asked for on every frame.
+  That size depends on the image just shown: a 1175x661 rect gives a 1175x660 image (keeping the
+  aspect ratio), after which the rect reads 1175x660, then 1173x660, and back. A replay of that
+  loop changed the image size on 260 of 260 frames, so every frame was rescaled slightly
+  differently and everything, OSD included, jittered. The viewer now follows only real resizes
+  (more than 4 px, held for 5 frames): 0 size changes in the same replay.
+
+**Leftover MAVProxy processes.** The jitter test also listed nine MAVProxy processes left over from
+earlier test sessions: MAVProxy's console and map are separate processes and survive both Ctrl+C and
+a closed terminal, keeping MAVProxy itself alive. Worse, the ones from `--rc mavproxy` runs were
+started with `--sitl 127.0.0.1:5501` and could reconnect to the next simulation and send their own
+RC values into the port the radio uses. `sim.sh` now also stops everything of its run started in
+its SITL directory from its terminal session (ArduCopter, `sim_vehicle.py`, MAVProxy and children);
+with console and map open, closing the terminal and Ctrl+C both leave nothing behind within ~1 s.
+
+**Sizing the capture box with the radio.** The user put two sliders on channels 11 and 12 to size
+the AIM box. They arrived on Windows as buttons, not as positions: over USB, EdgeTX's joystick
+exposes channels 1-8 as analog axes and channels 9-32 as 24 on/off buttons (`axes=8 buttons=24`
+in the very first probe). With sticks, SF, SC and SB already on axes, only one axis was free.
+The bridge now reads axes and buttons as one input vector, so any control may sit on either and the
+calibration finds it; a slider found on a button is refused with an explanation. That lets the
+two-position SF move to a button channel and free an analog one. The sliders are sent to SITL on
+channels 11 (width) and 12 (height) and mapped to 16-240 px on a log scale (mid slider ~62 px,
+fine steps at the small sizes targets usually have). Live check: AIM with the sliders at 1800/1300
+showed a 140x36 box, adjusting them fitted it to the water tower's tank, TRACK captured exactly that
+box (0.88) and followed it through a 15 deg yaw.
+
+The user then simplified it: a square box and **one** slider for its side. The bridge calibrates a
+single slider and sends it on channel 11 (an old two-slider calibration keeps working through its
+width slider); the FPV view makes the AIM box square. With one slider no channel has to be freed:
+it fits on the one analog channel left (CH5), SF stays where it is.
+
+**A 4-30 px capture box.** The user narrowed the slider's range to 4-30 px (log scale, mid ~11 px;
+`+` / `-` now step by 2 px from a 16 px default). A 4 px box looked risky: VitTrack builds its
+template from a crop twice the box (8x8 px) upscaled to 128x128. On the `suv` clip it held anyway:
+
+| Operator box | Hybrid | Vit alone | CSRT alone |
+|---|---|---|---|
+| 4 px | 807/807, IoU 0.72 | 792/807, IoU 0.72 | 807/807, IoU 0.04 |
+| 8 px | 807/807, IoU 0.71 | 807/807, IoU 0.71 | 807/807, IoU 0.14 |
+| 16 px | 807/807, IoU 0.61 | 807/807, IoU 0.61 | 807/807, IoU 0.26 |
+| 30 px | 807/807, IoU 0.77 | 807/807, IoU 0.77 | 807/807, IoU 0.28 |
+
+VitTrack grows the box to the target's real size by itself (IoU 0.72 from a 4 px start), while CSRT
+keeps the size it was given. Caveat: a plain grass background without look-alikes; small boxes on
+cluttered backgrounds are untested.

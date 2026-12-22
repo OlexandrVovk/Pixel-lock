@@ -11,7 +11,7 @@ The story of how it was built (decisions, dead ends, measurements): [docs/devlog
 | Gazebo Harmonic, ROS 2 Jazzy | system packages | |
 | ArduPilot **Copter-4.7.3** | `~/ardupilot` | `./waf configure --board sitl && ./waf copter` |
 | ardupilot_gazebo plugin | `~/ardupilot_gazebo/build` | `GZ_VERSION=harmonic`, cmake + make |
-| Python environment | `~/venvs/sim` | MAVProxy, pymavlink, empy 3.3.4 |
+| Python environment | `~/venvs/sim` | MAVProxy, pymavlink, empy 3.3.4, `opencv-contrib-python` 5.1 (CSRT needs the contrib build) |
 
 All paths can be overridden with `ARDUPILOT_HOME`, `ARDUPILOT_GAZEBO_HOME`, `FPVSIM_VENV`,
 `FPVSIM_STATE` (see `scripts/env.sh`). The project does not modify `~/.bashrc` or `~/.profile`.
@@ -24,6 +24,7 @@ cd /mnt/c/pixel-lock
 ./scripts/sim.sh --wipe         # same, after editing config/fpv_quad.parm (reloads default params)
 ./scripts/sim.sh --view gazebo  # Gazebo's 3D GUI instead of the FPV window (also: both, none)
 ./scripts/sim.sh --preset iris  # stock ArduPilot iris in iris_runway, for comparison
+./scripts/sim.sh --cam 1280x720 # sharper FPV camera (default 640x480), see "FPV view"
 ./scripts/sim.sh --help         # also: --world, --frame, --params, --headless, --no-console
 ```
 
@@ -31,7 +32,8 @@ cd /mnt/c/pixel-lock
 this is incremental and takes about a second when nothing changed.
 
 - **Stopping:** `Ctrl+C` in the MAVProxy terminal, or just close the terminal. The script shuts down
-  Gazebo and ArduCopter itself. (MAVProxy 1.8's `exit` command is disabled by default.)
+  Gazebo, ArduCopter, MAVProxy with its console and map, the FPV view and the RC relay.
+  (MAVProxy 1.8's `exit` command is disabled by default.)
 - **Logs:** `~/.fpvsim/logs/` (`gz.log`, `arducopter.log`, `build.log`). SITL state per preset
   (eeprom, dataflash `.BIN` flight logs): `~/.fpvsim/sitl-fpv`, `~/.fpvsim/sitl-iris`.
   Parameters stored in eeprom take precedence over the param files: use `--wipe` after editing them.
@@ -79,6 +81,21 @@ lies on the real horizon in the video; if you change the camera in `models/fpv_q
 pass `--cam-hfov`/`--cam-tilt` to `tools/fpv_view.py`. In this mode `sim.sh` raises MAVProxy's
 telemetry rate from 4 to 20 Hz so the horizon moves smoothly.
 
+**Camera resolution.** `sim.sh --cam WxH` renders the FPV camera at another resolution (a copy of the
+quad model in `~/.fpvsim/override`, the repo stays unchanged). Measured on CPU rendering with the FPV
+window, console and map:
+
+| `--cam` | FPV window | Gazebo | Real-time factor |
+|---|---|---|---|
+| default 640x480 | 56-60 fps | ~2 cores | 1.0 |
+| **1280x720** | 54-57 fps | ~3.3 cores | 1.0 |
+| 1920x1080 | 39-47 fps | ~5 cores | stalls down to 0.2 every few seconds |
+
+1280x720 is the sweet spot; Full HD is not usable on CPU rendering. The tracker always works on the
+frame scaled to 640 px wide (what it was validated on), whatever the camera resolution. The FPV
+window opens with the camera's aspect ratio. The view logs its frame rate every 10 s to
+`~/.fpvsim/logs/fpv_view.log`.
+
 Keys in the FPV window: `f` fullscreen, `o` OSD on/off, `s` screenshot (`~/.fpvsim/screenshots`),
 `r` restart the flight (see below), `q`/`Esc` close the window (the simulation keeps running).
 
@@ -107,6 +124,14 @@ radio --USB joystick--> tools/rc_bridge.py (Windows) --UDP :5510--> tools/rc_rel
 | 1-4 | roll, pitch, throttle, yaw | Mode 2 sticks, 1000..2000 us |
 | 5 | SF | arm / disarm (`RC5_OPTION` 153); arming needs throttle down and happens on the switch's transition only: if SF is already up, flip it down and up (the OSD says `FLIP SF TO ARM`) |
 | 6 | SC | STABILIZE / ALT_HOLD / ACRO, in the positions chosen during calibration |
+| 7 | SB | target tracking: OFF / AIM / TRACK (read by the FPV view, ignored by ArduPilot); add it to an existing calibration with `python tools\rc_bridge.py --calibrate track` |
+| 11 | a slider | side of the square capture box in AIM (FPV view only); `python tools\rc_bridge.py --calibrate box` |
+
+These are the channels the bridge **sends to SITL**; on the radio the controls can sit on any
+channel, the calibration finds them. One limit: over USB, EdgeTX sends only channels 1-8 as analog
+axes, channels 9-32 arrive as on/off buttons. Sticks, SC, SB and the slider need channels 1-8
+(with SF on CH6, SC on CH7 and SB on CH8, CH5 is free for the slider); the two-position SF also
+works on a button channel. The calibration says so if the slider ends up on a button channel.
 
 **Failsafe.** SITL keeps using the last RC packet forever, so `rc_relay.py` behaves like a
 receiver: when the bridge goes silent for 0.3 s (stopped, crashed, radio unplugged, laptop
@@ -114,6 +139,54 @@ asleep) it sends throttle 950 us, ArduPilot's throttle failsafe lands the quad
 (`FS_THR_ENABLE` 3) and the OSD shows `RXLOSS`. Without a running bridge the quad will not arm.
 
 For scripted flights without a radio use `--rc mavproxy` (MAVProxy's RC, as before).
+
+## Target tracking
+
+Switch **SB** (channel 7, `CH7 = SB` in the EdgeTX mixer), three positions:
+
+1. **OFF**.
+2. **AIM**: the capture box appears at the OSD crosshair (cyan corner brackets).
+   Fit it around the target with the radio's **slider** (sent on channel 11; side 4-30 px on a
+   log scale, finer at small sizes); without it `+` / `-` change the side (16 px by default). The
+   fit matters: the tracker works best with a box tight around the target.
+   Sizes are in the tracker's pixels (the frame scaled to 640 px wide).
+3. **TRACK**: the box's content is captured and followed by the Vit+CSRT hybrid tracker from `cv/`
+   (read `cv/AGENT_INSTRUCTIONS.md`: what it does, the evidence and its limits). Leaving TRACK
+   stops it.
+
+A two-position SB calibration from before still works (OFF / TRACK, no AIM stage); redo it with
+`python tools\rc_bridge.py --calibrate track` to get AIM. Key `t` starts/stops tracking without
+the radio.
+
+On the OSD: the box is green while VitTrack is confident, yellow while CSRT holds the target, red on
+a re-initialisation; its confidence above it; a thin line from the crosshair to the target (the
+aim offset); `TRACK` / `TRACK HOLD` and the time per update above the stick boxes. The tracker
+runs in its own thread on every second camera frame (30 Hz), on the 640x480 frames it was tested
+with.
+
+**Evaluation against ground truth.** `tools/track_eval.py` records a clip with a fixed camera that
+has the FPV camera's intrinsics and computes, for every frame, the exact box of a moving target
+from its path (no hand labelling), then scores the trackers:
+
+```bash
+source scripts/env.sh
+python tools/track_eval.py record --scenario suv      # suv | suv_close | road
+python tools/track_eval.py run --scenario suv --video
+```
+
+| Scenario | Hybrid (40 px capture) | Vit alone | CSRT alone |
+|---|---|---|---|
+| `suv`: SUV doing figure eights 25-70 m away | 100 % locked, IoU 0.71 | 100 %, 0.71 | 100 %, 0.21 |
+| `suv_close`: closer; the SUV leaves the image for ~7 s | **34 %**, 0.20 | 82 %, 0.47 | 34 %, 0.08 |
+| `road`: car passing parked look-alikes and a pole | 100 %, 0.69 | 100 %, 0.69 | 100 %, 0.38 |
+
+OpenCV 5.1, "locked" = box centre within the target's size of the true centre. While the target
+stays in the image every tracker holds it. When it leaves, CSRT collapses to a degenerate box in
+the image corner and the hybrid keeps re-initialising Vit there (116 times), so it never finds the
+target again; Vit alone kept its box at the exit point and caught the target when it came back.
+None of them reports "lost". VitTrack in OpenCV 5.1 is not the implementation the tracker was
+validated with (4.10): boxes differ from the second frame on (by 0.7 px typically, completely in
+the hard cases), CSRT is identical. See `docs/devlog.md` for the details.
 
 ## Restarting a flight
 
@@ -193,3 +266,4 @@ D3D12 hard-froze Windows; do not enable it until the Intel graphics driver has b
 3. ✅ FPV camera: pilot view window + ROS 2 `/fpv/image_raw`
 4. ✅ RadioMaster TX12 transmitter (USB) → UDP → SITL, textured ground
 5. ✅ World: race course, forest, village, roads and power line, parking, moving targets, fiducials
+6. ✅ Target tracking from the OSD (switch SB), evaluated against simulator ground truth
