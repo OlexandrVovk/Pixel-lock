@@ -759,3 +759,66 @@ with this Gazebo setup: more realistic, at the price of a slower reset.
 - "A test that prints OK is not a test."
 - The AHRS finding is worth a paragraph of its own: a default inherited from an example
   configuration silently changes what the autopilot flies on.
+
+---
+
+## Arming: from 24 seconds to 2, and telling the pilot why (2026-12-22)
+
+### The complaint
+
+"Arming takes very long." The user's own telemetry log (`mav.tlog`) told the story:
+
+- ArduPilot booted with SF already in the ARM position; it only arms on the switch's transition, so
+  nothing happened, and nothing said so.
+- The first flips were refused with "Accels inconsistent", later "Gyros inconsistent"; ready to arm
+  came ~22 s after boot.
+- After crashes: "Arm: Leaning" (quad on its side), more "inconsistent", once "Check mag field".
+- All of it only in the MAVProxy console, never in the FPV window: the pilot was flipping blind.
+
+### Measuring instead of guessing
+
+A probe booted SITL from scratch per variant and asked for fresh reasons every 2 s
+(`MAV_CMD_RUN_PREARM_CHECKS`; ArduPilot otherwise repeats them only every 30 s):
+
+| Variant | Ready to arm | Notes |
+|---|---|---|
+| as was | 22.8 s | accels inconsistent until ~10 s, gyros until ~20 s |
+| `INS_USE2/3 0`, no compass | 22.8 s | no change: unused IMUs still count for the consistency check |
+| skip INS arming checks | 2.2 s | but also armed **upside down**: "Leaning" lives in the same check group |
+| skip INS + GPS checks | 2.2 s | GPS was never the gate for ACRO / STABILIZE / ALT_HOLD |
+| no compass | 2.2 s, arm refused | removing the compass breaks arming; it stays |
+| `SIM_IMU_COUNT 1` | never | "3D Accel calibration needed" |
+| **`SIM_IMU_COUNT 1` + neutral IMU-2 calibration** | **~2 s** | "Leaning" still refused; re-arm 0.4 s after a crash + reset |
+
+The 22 s came from `AP_Arming::ins_accels_consistent` / `ins_gyros_consistent`: with more than one
+IMU, accels must agree for 10 s, and only then does the 10 s gyro window start. Two windows in a
+row, restarted by every hard landing. With one IMU the check does not apply.
+
+Getting one IMU took a detour: `SIM_IMU_COUNT 1` alone failed with "3D Accel calibration needed",
+and `INS_ENABLE_MASK 1` failed the same way. Reading `accel_calibrated_ok_all()` explained it: an
+IMU that is not present must not have calibration values, and SITL's stock `copter.parm` gives IMU 2
+offsets of 0.001 and scales of 1.001. Resetting those to neutral fixed it. A single IMU is also
+simply what a 5" FPV flight controller has.
+
+The user had approved "one IMU and no compass"; the measurements kept the compass, because without
+it ArduPilot refused to arm and it costs nothing here (ArduPilot flies on the simulator's state).
+
+### Telling the pilot
+
+While disarmed the OSD now shows, under `DISARMED`, what Betaflight calls arming-disabled flags:
+`NOT READY` with ArduPilot's pre-arm reason, `ARM REFUSED` with the reason of a failed attempt,
+`FLIP SF TO ARM` when ready but SF has been up for more than a second, or `READY`. Two details:
+
+- "Leaning" is checked only when arming, not in the pre-arm checks, so the ready flag stays set
+  while the quad lies on its side; the first version wiped the reason as soon as the flag said
+  "ready". Arm-time refusals are now kept for 5 s.
+- MAVProxy starts the telemetry streams only after downloading all ~1370 parameters (~15 s), so
+  the viewer requests `SYS_STATUS` itself as soon as it sees the autopilot.
+
+Tested on a live SITL through the viewer's own telemetry code: quad tilted 80 deg and SF flipped:
+`ARM REFUSED: Leaning`; after `r`, with SF still up: `FLIP SF TO ARM`; SF down: `READY`.
+
+### Notes for the article
+
+- The probe table above; "the obvious fix (disable the checks) also let it arm upside down".
+- Reading `accel_calibrated_ok_all()` as the turning point.

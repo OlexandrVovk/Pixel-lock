@@ -70,7 +70,9 @@ rendering.
 With `--view fpv` (the default for the FPV quad) Gazebo runs without its GUI and
 `tools/fpv_view.py` shows the drone's camera: 640x480 at 60 frames/s, ~110 deg horizontal FOV,
 tilted up 30 deg, with a Betaflight-style OSD from a MAVLink stream MAVProxy forwards to UDP
-14552: flight mode, armed state, a scrolling heading tape, artificial horizon, stick positions
+14552: flight mode, armed state (and, while disarmed, why it will not arm: `NOT READY` /
+`ARM REFUSED` with ArduPilot's reason, `FLIP SF TO ARM`, `READY`), a scrolling heading tape,
+artificial horizon, stick positions
 (two boxes, Mode 2: throttle/yaw left, pitch/roll right; channels follow `RCMAP_*`), throttle
 stick position, altitude, ground speed, and `RXLOSS` when the transmitter link is lost. The horizon line is projected through the camera model (FOV, 30 deg uptilt), so it
 lies on the real horizon in the video; if you change the camera in `models/fpv_quad/model.sdf`,
@@ -103,7 +105,7 @@ radio --USB joystick--> tools/rc_bridge.py (Windows) --UDP :5510--> tools/rc_rel
 | Channel | Control | |
 |---|---|---|
 | 1-4 | roll, pitch, throttle, yaw | Mode 2 sticks, 1000..2000 us |
-| 5 | SF | arm / disarm (`RC5_OPTION` 153); arming needs throttle down |
+| 5 | SF | arm / disarm (`RC5_OPTION` 153); arming needs throttle down and happens on the switch's transition only: if SF is already up, flip it down and up (the OSD says `FLIP SF TO ARM`) |
 | 6 | SC | STABILIZE / ALT_HOLD / ACRO, in the positions chosen during calibration |
 
 **Failsafe.** SITL keeps using the last RC packet forever, so `rc_relay.py` behaves like a
@@ -161,6 +163,10 @@ fine for a slow iris, wrong for an FPV quad. FpvQuadDynamics models per motor:
 
 ArduPilotPlugin relays the motor outputs (control type `COMMAND`, throttle 0..1 per motor) and
 keeps lock-step with SITL.
+
+**One IMU.** The quad has a single IMU, like most FPV flight controllers (`SIM_IMU_COUNT 1`).
+With SITL's default two IMUs ArduPilot refuses to arm until both agree for 10 s (accels, then
+gyros: ~20 s after boot and again after every crash); with one it is ready about 2 s after boot.
 
 **State estimation.** ArduPilot here flies on the simulator's true attitude and position
 (`AHRS_EKF_TYPE` 10), not on its EKF3 estimate: the plugin configuration (taken from ArduPilot's

@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from reset_flight import RESET_TOPIC, needs_reboot, prearm_ok, start_reset  # noqa: E402
 
 WINDOW = "FPV"
+ARM_CHANNEL = 5             # arm switch SF (RC5_OPTION 153 in config/fpv_quad.parm)
 SHOT_DIR = os.path.expanduser("~/.fpvsim/screenshots")
 
 
@@ -77,10 +78,21 @@ class Telemetry(threading.Thread):
         self.reset_rebooted = False
         self.ahrs_type = None                # decides whether a reset needs a reboot
         self.reset_min_age = 3.0
+        self.prearm = None                   # ArduPilot's "ready to arm" flag (SYS_STATUS)
+        self.reason, self.reason_t = None, 0.0   # latest "PreArm:"/"Arm:" reason
+        self.reason_kind = None              # "PreArm" (not ready) or "Arm" (an arming attempt failed)
+        self.prearm_asked = 0.0
+        self.sf_high_since = None            # arm switch in ARM position since (while disarmed)
 
     def run(self):
         mav = self.mavutil.mavlink
         while True:
+            if (self.vehicle and self.prearm is False and not self.data.get("armed")
+                    and time.time() - self.prearm_asked > 2.0):
+                # ArduPilot repeats pre-arm failures only every 30 s; ask for a fresh reason.
+                self.conn.mav.command_long_send(*self.vehicle, mav.MAV_CMD_RUN_PREARM_CHECKS,
+                                                0, 0, 0, 0, 0, 0, 0, 0)
+                self.prearm_asked = time.time()
             if self.reset_wanted and self.vehicle:
                 self.reset_wanted = False
                 reboot = needs_reboot(self.ahrs_type)
@@ -94,6 +106,12 @@ class Telemetry(threading.Thread):
                 continue
             t = msg.get_type()
             if t == "HEARTBEAT" and msg.type != mav.MAV_TYPE_GCS:
+                if self.vehicle is None:
+                    # MAVProxy only starts the telemetry streams after downloading all
+                    # parameters (~15 s): ask for the arming state ourselves right away.
+                    self.conn.mav.command_long_send(msg.get_srcSystem(), msg.get_srcComponent(),
+                                                    mav.MAV_CMD_SET_MESSAGE_INTERVAL, 0,
+                                                    mav.MAVLINK_MSG_ID_SYS_STATUS, 5e5, 0, 0, 0, 0, 0)
                 self.vehicle = (msg.get_srcSystem(), msg.get_srcComponent())
                 self.data["mode"] = self.mavutil.mode_string_v10(msg)
                 self.data["armed"] = bool(msg.base_mode & mav.MAV_MODE_FLAG_SAFETY_ARMED)
@@ -107,6 +125,15 @@ class Telemetry(threading.Thread):
                             msg.rollspeed, msg.pitchspeed, msg.yawspeed)
             elif t == "RC_CHANNELS":
                 self.rc = [getattr(msg, "chan%d_raw" % i) for i in range(1, 19)]
+                if self.rc[ARM_CHANNEL - 1] > 1800 and not self.data.get("armed"):
+                    self.sf_high_since = self.sf_high_since or time.time()
+                else:
+                    self.sf_high_since = None
+            elif t == "STATUSTEXT" and msg.text.startswith(("PreArm: ", "Arm: ")):
+                # "Arm:" comes from checks run only when arming (e.g. "Leaning"), so it can
+                # appear while the ready-to-arm flag is set.
+                self.reason_kind, self.reason = msg.text.split(": ", 1)
+                self.reason_t = time.time()
             elif t == "PARAM_VALUE" and msg.param_id in self.PARAMS:
                 if msg.param_id == "AHRS_EKF_TYPE":
                     self.ahrs_type = int(msg.param_value)
@@ -115,9 +142,13 @@ class Telemetry(threading.Thread):
                 self.rcmap_got.add(msg.param_id)
             elif t == "GLOBAL_POSITION_INT":
                 self.data["alt"] = msg.relative_alt / 1000.0
-            elif (t == "SYS_STATUS" and self.reset_t and self.reset_rebooted
-                  and time.time() - self.reset_t > self.reset_min_age and prearm_ok(msg)):
-                self.reset_t = None              # rebooted and ready to arm again
+            elif t == "SYS_STATUS":
+                self.prearm = prearm_ok(msg)
+                if self.prearm and self.reason_kind == "PreArm":
+                    self.reason = None
+                if (self.reset_t and self.reset_rebooted and self.prearm
+                        and time.time() - self.reset_t > self.reset_min_age):
+                    self.reset_t = None          # rebooted and ready to arm again
 
     def request_reset(self):
         """Restart the flight (runs in the telemetry thread, which owns the MAVLink link)."""
@@ -137,6 +168,11 @@ class Telemetry(threading.Thread):
         d["rxloss"] = self.rx_loss()
         d["throttle"] = self.throttle_stick()
         d["resetting"] = self.reset_t is not None and time.time() - self.reset_t < 60
+        d["prearm"] = self.prearm
+        fresh = 10 if self.reason_kind == "PreArm" else 5
+        d["reason"] = self.reason if time.time() - self.reason_t < fresh and not d.get("armed") else None
+        d["arm_refused"] = d["reason"] is not None and self.reason_kind == "Arm"
+        d["flip_sf"] = self.sf_high_since is not None and time.time() - self.sf_high_since > 1.0
         return d
 
     def throttle_stick(self):
@@ -330,6 +366,18 @@ def draw_osd(img, tel, cam):
     if "armed" in d:
         text(img, "ARMED" if d["armed"] else "DISARMED", (w - pad, top), sc,
              (40, 40, 255) if d["armed"] else WHITE, anchor="right")
+    if d.get("armed") is False and not d["resetting"]:
+        # Arming state, like Betaflight's arming-disabled flags.
+        y2, orange, yellow, green = top + int(36 * k), (0, 150, 255), (0, 230, 255), (90, 230, 90)
+        if d["prearm"] is False or d["arm_refused"]:
+            text(img, "ARM REFUSED" if d["arm_refused"] else "NOT READY", (w - pad, y2), 0.65 * k,
+                 orange, "right")
+            if d["reason"]:
+                text(img, d["reason"], (w - pad, y2 + int(28 * k)), 0.55 * k, orange, "right")
+        elif d["prearm"] and d["flip_sf"]:
+            text(img, "FLIP SF TO ARM", (w - pad, y2), 0.65 * k, yellow, "right")
+        elif d["prearm"]:
+            text(img, "READY", (w - pad, y2), 0.65 * k, green, "right")
     if "alt" in d:
         text(img, "ALT %.1fm" % d["alt"], (pad, bottom), sc)
     if d["throttle"] is not None:

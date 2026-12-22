@@ -21,6 +21,19 @@ MOT_SPOOL_TIME   0.25
 # Gyro / rate filtering. SITL sensors are noise-free, so filters can sit high.
 INS_GYRO_FILTER  60
 
+# One IMU, like most FPV flight controllers. With two simulated IMUs ArduPilot will not arm until
+# accels and then gyros have agreed for 10 s each (~20 s after boot, again after every crash).
+# copter.parm gives IMU 2 calibration values; an unused IMU with calibration values fails the
+# "3D Accel calibration needed" check, so they are reset to neutral.
+SIM_IMU_COUNT    1
+EK3_IMU_MASK     1
+INS_ACC2OFFS_X   0
+INS_ACC2OFFS_Y   0
+INS_ACC2OFFS_Z   0
+INS_ACC2SCAL_X   1
+INS_ACC2SCAL_Y   1
+INS_ACC2SCAL_Z   1
+
 # Rate controllers (roll/pitch authority ~1270 rad/s^2 per unit output, 20 ms motor lag).
 ATC_RAT_RLL_P    0.04
 ATC_RAT_RLL_I    0.04
