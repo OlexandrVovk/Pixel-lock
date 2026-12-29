@@ -5,6 +5,10 @@ cv/AGENT_INSTRUCTIONS.md for how it works and its limits) on the FPV camera, in 
 Frames are scaled to TRACK_WIDTH (640 px) first: the tracker was validated on 640 px wide frames
 and its box sizes and thresholds refer to that; boxes are therefore in those pixels.
 
+Every result carries `t_frame`, when its camera frame arrived in this process (wall clock): the
+guidance (tools/guidance.py) rotates the target's pixel into the world with the attitude of that
+moment, not of the moment the tracker finished.
+
 Capture: a `box` = (w, h) px rectangle centred on the image centre (the OSD crosshair) on the newest
 frame.
 After that every `step`-th camera frame goes through update(): the camera runs at 60 Hz, so the
@@ -37,7 +41,7 @@ def to_bgr(msg):
 
 
 class TargetTracker(threading.Thread):
-    """Runs the hybrid tracker on frames from a FrameSource (latest() -> (seq, gz Image))."""
+    """Runs the hybrid tracker on frames from a FrameSource (latest_t() -> (seq, gz Image, arrival time))."""
 
     def __init__(self, frames, box=(40, 40), step=2):
         super().__init__(daemon=True)
@@ -46,6 +50,8 @@ class TargetTracker(threading.Thread):
         self.command = None                  # "start" | "stop", picked up by the thread
         self.active = False
         self.result = None                   # (TrackResult, (frame w, frame h))
+        self.result_t = None                 # arrival time of the frame `result` was computed on
+        self.session = 0                     # counts captures: a new one is a new target
         self.ms = 0.0                        # time per update, smoothed
         self.error = None
         self.hybrid = None
@@ -61,7 +67,7 @@ class TargetTracker(threading.Thread):
     def snapshot(self):
         with self.lock:
             return {"active": self.active, "result": self.result, "ms": self.ms, "error": self.error,
-                    "box": self.box}
+                    "box": self.box, "t_frame": self.result_t, "session": self.session}
 
     def run(self):
         last_seq = 0
@@ -76,7 +82,7 @@ class TargetTracker(threading.Thread):
             if not self.active:
                 time.sleep(0.01)
                 continue
-            seq, msg = self.frames.latest()
+            seq, msg, t_frame = self.frames.latest_t()
             if seq - last_seq < self.step:
                 time.sleep(0.002)
                 continue
@@ -92,10 +98,11 @@ class TargetTracker(threading.Thread):
             last_seq = seq
             with self.lock:
                 self.result = (r, (frame.shape[1], frame.shape[0]))
+                self.result_t = t_frame
                 self.ms = ms if not self.ms else 0.9 * self.ms + 0.1 * ms
 
     def _capture(self):
-        seq, msg = self.frames.latest()
+        seq, msg, t_frame = self.frames.latest_t()
         if msg is None:
             return 0
         frame = to_bgr(msg)
@@ -112,4 +119,6 @@ class TargetTracker(threading.Thread):
             return seq
         with self.lock:
             self.active, self.error, self.result = True, None, (r, (w, h))
+            self.result_t = t_frame
+            self.session += 1
         return seq

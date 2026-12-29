@@ -15,6 +15,8 @@
 #   --wipe           wipe SITL eeprom so default params are reloaded
 #   --no-console     plain MAVProxy prompt, no console/map windows
 #   --cam WxH        FPV camera resolution, e.g. 1280x720 or 1920x1080 (default: the model's 640x480)
+#   --target-size M  real width of the tracked target in metres (the ring: 7.8), for the pursuit
+#                    autopilot's range estimate; see "Autonomous pursuit" in the README
 #   --gpu            render the camera on the GPU (WSLg D3D12, Ogre 1.x); not with the Gazebo GUI
 #
 # Ctrl+C or closing the terminal stops everything. Logs: $FPVSIM_STATE/logs,
@@ -31,6 +33,7 @@ PARAM_FILES=()
 VIEW=""
 RC=""
 CAM=""
+TARGET_SIZE=0
 GPU=${FPVSIM_GPU:-0}
 WIPE=0
 CONSOLE=1
@@ -46,11 +49,12 @@ while (($#)); do
         --headless)   VIEW=none; shift ;;
         --rc)         RC=$2; shift 2 ;;
         --cam)        CAM=$2; shift 2 ;;
+        --target-size) TARGET_SIZE=$2; shift 2 ;;
         --gpu)        GPU=1; shift ;;
         --wipe)       WIPE=1; shift ;;
         --no-console) CONSOLE=0; shift ;;
         --)           shift; EXTRA=("$@"); break ;;
-        -h|--help)    sed -n '2,23p' "$0"; exit 0 ;;
+        -h|--help)    sed -n '2,25p' "$0"; exit 0 ;;
         *)            echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
     esac
 done
@@ -205,7 +209,8 @@ for p in "${PARAM_FILES[@]}"; do sv_args+=("--add-param-file=$p"); done
 
 # FPV view: camera straight from Gazebo, OSD from a MAVLink stream MAVProxy forwards to 14552.
 if [[ $VIEW == fpv || $VIEW == both ]]; then
-    python "$FPVSIM_ROOT/tools/fpv_view.py" >"$FPVSIM_STATE/logs/fpv_view.log" 2>&1 &
+    python "$FPVSIM_ROOT/tools/fpv_view.py" --target-size "$TARGET_SIZE" \
+        --auto-log "$FPVSIM_STATE/logs/autoflight.csv" >"$FPVSIM_STATE/logs/fpv_view.log" 2>&1 &
     VIEWER_PID=$!
     # MAVProxy requests telemetry at 4 Hz by default: too choppy for roll/pitch on the OSD.
     sv_args+=(--out=127.0.0.1:14552 --mavproxy-args=--streamrate=20)

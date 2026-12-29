@@ -88,5 +88,15 @@ FLTMODE6         1
 FS_THR_ENABLE    3
 FS_THR_VALUE     975
 
+# Autonomous pursuit (tools/autoflight.py flies GUIDED_NOGPS with SET_ATTITUDE_TARGET at 50 Hz).
+# GUID_TIMEOUT: the default 3 s would keep an old attitude target for 3 s if the sender died; after
+# the timeout ArduPilot levels the quad and holds altitude. WP_SPD_UP / WP_SPD_DN (m/s): the
+# climb rate the target's "thrust" field maps to (0.5 = hold altitude, 1.0 = WP_SPD_UP, 0.0 =
+# WP_SPD_DN); the autopilot reads both from the vehicle. The defaults (2.5 / 1.5) are too slow for
+# following a target that is 10 m above or below.
+GUID_TIMEOUT     0.5
+WP_SPD_UP        5
+WP_SPD_DN        3
+
 # Logging: Copter default plus ATTITUDE_FAST (RATE/ATT at loop rate) for tuning analysis.
 LOG_BITMASK      180223

@@ -9,7 +9,9 @@ overlay, Mode 2), throttle, altitude and ground speed.
 Target tracking, switch SB (channel 7): OFF; AIM shows the square capture box at the OSD crosshair,
 sized with the radio's slider on channel 11, or with + / - without it; TRACK captures what is
 inside it and follows it with the Vit+CSRT hybrid tracker (tools/target_tracker.py, cv/). Leaving
-TRACK stops it.
+TRACK stops it. While in the air, TRACK also hands the quad to the pursuit autopilot
+(tools/autoflight.py): it flies at the target; moving a stick, SB out of TRACK, or losing the target
+gives control back to the pilot. `--no-auto` keeps tracking without flying.
 
 Keys: q / Esc quit, f fullscreen, o OSD on/off, s screenshot (~/.fpvsim/screenshots),
       r restart the flight (see tools/reset_flight.py), t start/stop tracking (without the radio),
@@ -21,6 +23,7 @@ import os
 import sys
 import threading
 import time
+from collections import deque
 
 import cv2
 import numpy as np
@@ -29,6 +32,8 @@ from gz.msgs10.image_pb2 import Image
 from gz.transport13 import Node
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from autoflight import AutoFlight, TrackerSource  # noqa: E402
+from guidance import Camera, Config  # noqa: E402
 from reset_flight import RESET_TOPIC, needs_reboot, prearm_ok, start_reset  # noqa: E402
 from target_tracker import TRACK_WIDTH, TargetTracker  # noqa: E402
 
@@ -54,6 +59,7 @@ class FrameSource:
         self.lock = threading.Lock()
         self.msg = None
         self.seq = 0
+        self.t = 0.0                  # wall-clock arrival time of the newest frame
         self.node = Node()
         if not self.node.subscribe(Image, topic, self._cb):
             raise SystemExit("cannot subscribe to " + topic)
@@ -62,17 +68,26 @@ class FrameSource:
         with self.lock:
             self.msg = msg
             self.seq += 1
+            self.t = time.time()
 
     def latest(self):
         with self.lock:
             return self.seq, self.msg
+
+    def latest_t(self):
+        """(sequence number, frame, arrival time)"""
+        with self.lock:
+            return self.seq, self.msg, self.t
 
 
 class Telemetry(threading.Thread):
     """Listens to a MAVLink stream and keeps what the OSD shows."""
 
     RCMAP = ("RCMAP_ROLL", "RCMAP_PITCH", "RCMAP_THROTTLE", "RCMAP_YAW")
-    PARAMS = RCMAP + ("AHRS_EKF_TYPE",)      # fetched once from the vehicle
+    FLTMODES = tuple("FLTMODE%d" % i for i in range(1, 7))
+    # Fetched once from the vehicle: stick channels, the AHRS source (how a reset works), the climb
+    # rate limits (what "thrust" means to SET_ATTITUDE_TARGET) and the mode switch's modes.
+    PARAMS = RCMAP + ("AHRS_EKF_TYPE", "WP_SPD_UP", "WP_SPD_DN", "FLTMODE_CH") + FLTMODES
 
     def __init__(self, url):
         super().__init__(daemon=True)
@@ -82,6 +97,12 @@ class Telemetry(threading.Thread):
         self.data = {}
         self.last_hb = 0.0
         self.att = None        # (receive time, roll, pitch, yaw, p, q, r), radians
+        self.att_hist = deque(maxlen=400)   # the same, last ~8 s at 50 Hz: att_at() looks up the
+                                            # attitude at the time a camera frame was taken
+        self.params = {}                    # PARAMS as the vehicle reports them
+        self.out_lock = threading.Lock()    # commands to the vehicle, sent by run(), the only
+        self.out_att = None                 # user of the link: (quaternion, thrust)
+        self.out_mode = None                # custom mode number
         self.rc = None         # raw RC input PWM, index 0 = channel 1
         # Stick -> channel mapping, ArduPilot defaults until the vehicle tells us (AETR).
         self.rcmap = {"RCMAP_ROLL": 1, "RCMAP_PITCH": 2, "RCMAP_THROTTLE": 3, "RCMAP_YAW": 4}
@@ -110,6 +131,7 @@ class Telemetry(threading.Thread):
                 self.conn.mav.command_long_send(*self.vehicle, mav.MAV_CMD_RUN_PREARM_CHECKS,
                                                 0, 0, 0, 0, 0, 0, 0, 0)
                 self.prearm_asked = time.time()
+            self._flush_commands()
             if self.reset_wanted and self.vehicle:
                 self.reset_wanted = False
                 reboot = needs_reboot(self.ahrs_type)
@@ -125,21 +147,26 @@ class Telemetry(threading.Thread):
             if t == "HEARTBEAT" and msg.type != mav.MAV_TYPE_GCS:
                 if self.vehicle is None:
                     # MAVProxy only starts the telemetry streams after downloading all
-                    # parameters (~15 s): ask for the arming state ourselves right away.
-                    self.conn.mav.command_long_send(msg.get_srcSystem(), msg.get_srcComponent(),
-                                                    mav.MAV_CMD_SET_MESSAGE_INTERVAL, 0,
-                                                    mav.MAVLINK_MSG_ID_SYS_STATUS, 5e5, 0, 0, 0, 0, 0)
+                    # parameters (~15 s): ask for the arming state ourselves right away, and
+                    # for the attitude at 50 Hz (the guidance wants it more often than 20 Hz).
+                    for mid, us in ((mav.MAVLINK_MSG_ID_SYS_STATUS, 5e5), (mav.MAVLINK_MSG_ID_ATTITUDE, 2e4)):
+                        self.conn.mav.command_long_send(msg.get_srcSystem(), msg.get_srcComponent(),
+                                                        mav.MAV_CMD_SET_MESSAGE_INTERVAL, 0,
+                                                        mid, us, 0, 0, 0, 0, 0)
                 self.vehicle = (msg.get_srcSystem(), msg.get_srcComponent())
                 self.data["mode"] = self.mavutil.mode_string_v10(msg)
+                self.data["custom_mode"] = msg.custom_mode
                 self.data["armed"] = bool(msg.base_mode & mav.MAV_MODE_FLAG_SAFETY_ARMED)
                 self.last_hb = time.time()
                 if len(self.rcmap_got) < len(self.PARAMS) and time.time() - self.rcmap_asked > 10:
                     self.ask_params(msg.get_srcSystem(), msg.get_srcComponent())
             elif t == "VFR_HUD":
                 self.data["speed"] = msg.groundspeed
+                self.data["climb"] = msg.climb                    # m/s, up positive
             elif t == "ATTITUDE":
                 self.att = (time.time(), msg.roll, msg.pitch, msg.yaw,
                             msg.rollspeed, msg.pitchspeed, msg.yawspeed)
+                self.att_hist.append(self.att)
             elif t == "RC_CHANNELS":
                 self.rc = [getattr(msg, "chan%d_raw" % i) for i in range(1, 19)]
                 if self.rc[ARM_CHANNEL - 1] > 1800 and not self.data.get("armed"):
@@ -152,9 +179,10 @@ class Telemetry(threading.Thread):
                 self.reason_kind, self.reason = msg.text.split(": ", 1)
                 self.reason_t = time.time()
             elif t == "PARAM_VALUE" and msg.param_id in self.PARAMS:
+                self.params[msg.param_id] = msg.param_value
                 if msg.param_id == "AHRS_EKF_TYPE":
                     self.ahrs_type = int(msg.param_value)
-                else:
+                elif msg.param_id in self.RCMAP:
                     self.rcmap[msg.param_id] = int(msg.param_value)
                 self.rcmap_got.add(msg.param_id)
             elif t == "GLOBAL_POSITION_INT":
@@ -170,6 +198,69 @@ class Telemetry(threading.Thread):
     def request_reset(self):
         """Restart the flight (runs in the telemetry thread, which owns the MAVLink link)."""
         self.reset_wanted = True
+
+    # -- commands to the vehicle: queued here, sent by run() (the only user of the link) ------------
+    def send_attitude_target(self, quat, thrust):
+        """SET_ATTITUDE_TARGET: quaternion (w, x, y, z) and thrust; the newest replaces an unsent one."""
+        with self.out_lock:
+            self.out_att = (quat, thrust)
+
+    def request_mode(self, custom_mode):
+        with self.out_lock:
+            self.out_mode = int(custom_mode)
+
+    def _flush_commands(self):
+        with self.out_lock:
+            att, self.out_att = self.out_att, None
+            mode, self.out_mode = self.out_mode, None
+        if not self.vehicle:
+            return
+        mav = self.mavutil.mavlink
+        if mode is not None:
+            self.conn.mav.command_long_send(*self.vehicle, mav.MAV_CMD_DO_SET_MODE, 0,
+                                            mav.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, mode, 0, 0, 0, 0, 0)
+        if att is not None:
+            quat, thrust = att
+            # type mask 0b00000111: body rates ignored, attitude and thrust used
+            self.conn.mav.set_attitude_target_send(0, *self.vehicle, 0b00000111, list(quat), 0.0, 0.0, 0.0,
+                                                   thrust)
+
+    def att_at(self, t):
+        """Attitude (roll, pitch, yaw) at wall-clock time t: interpolated between telemetry samples,
+        or extrapolated with the body rates for up to 0.1 s past the newest one. None without data."""
+        hist = list(self.att_hist)
+        if not hist:
+            return None
+        if t >= hist[-1][0]:
+            last = hist[-1]
+            dt = min(t - last[0], 0.1)
+            roll, pitch, yaw, p, q, r = last[1:]
+            sr, cr = math.sin(roll), math.cos(roll)
+            cp = max(0.1, abs(math.cos(pitch))) * (1 if math.cos(pitch) >= 0 else -1)
+            return (roll + (p + (q * sr + r * cr) * math.sin(pitch) / cp) * dt,
+                    pitch + (q * cr - r * sr) * dt,
+                    yaw + ((q * sr + r * cr) / cp) * dt)
+        if t <= hist[0][0]:
+            return hist[0][1:4]
+        for a, b in zip(reversed(hist[:-1]), reversed(hist[1:])):
+            if a[0] <= t <= b[0]:
+                k = (t - a[0]) / max(1e-6, b[0] - a[0])
+                dyaw = (b[3] - a[3] + math.pi) % (2 * math.pi) - math.pi
+                return (a[1] + k * (b[1] - a[1]), a[2] + k * (b[2] - a[2]), a[3] + k * dyaw)
+        return hist[-1][1:4]
+
+    def switch_mode(self):
+        """Custom mode number the flight-mode switch (SC) selects right now; None if unknown."""
+        n = int(self.params.get("FLTMODE_CH", 0))
+        if not self.rc or not 1 <= n <= len(self.rc):
+            return None
+        pwm = self.rc[n - 1]
+        if pwm in (0, 65535) or pwm < 900:
+            return None
+        slot = 1 if pwm < 1231 else 2 if pwm < 1361 else 3 if pwm < 1491 else 4 if pwm < 1621 \
+            else 5 if pwm < 1750 else 6
+        v = self.params.get("FLTMODE%d" % slot)
+        return None if v is None else int(v)
 
     def ask_params(self, sysid, compid):
         """Which RC channel carries each stick (channels may be remapped), and the AHRS source."""
@@ -415,6 +506,27 @@ def draw_track(img, snap):
          0.55 * k, col, "center")
 
 
+def draw_auto(img, auto):
+    """Autopilot status above the tracker's: what it is doing, with speed and range, or why it did
+    not engage / let go (shown for a few seconds)."""
+    h, w = img.shape[:2]
+    k = h / 720.0
+    y = h - int(112 * k) - int(30 * k)
+    if auto["engaged"]:
+        state = auto["state"] or "pursuit"
+        label = {"pursuit": "AUTO PURSUIT", "commit": "AUTO COMMIT", "done": "AUTO DONE",
+                 "lost": "AUTO NO BOX - STRAIGHT ON"}.get(state, "AUTO")
+        if not auto["confirmed"]:
+            label = "AUTO ENGAGING"
+        if auto["v"] is not None and auto["confirmed"]:
+            label += "  %.1f m/s" % auto["v"]
+        if auto["range"]:
+            label += "  %.0f m" % auto["range"]
+        text(img, label, (w // 2, y), 0.6 * k, (0, 150, 255) if state == "lost" else (0, 230, 255), "center")
+    elif auto["message"]:
+        text(img, auto["message"], (w // 2, y), 0.6 * k, (0, 150, 255), "center")
+
+
 def draw_osd(img, tel, cam):
     h, w = img.shape[:2]
     k = h / 720.0                      # layout designed at 720 px height
@@ -487,6 +599,21 @@ def main():
                          "wide frame); + / - change it")
     ap.add_argument("--track-step", type=int, default=2,
                     help="track every N-th camera frame (60 Hz camera: 2 = 30 Hz)")
+    ap.add_argument("--no-auto", action="store_true",
+                    help="track only: SB in TRACK never makes the autopilot fly the quad")
+    ap.add_argument("--target-size", type=float, default=0.0, metavar="M",
+                    help="real width of the target in metres (e.g. 7.8 for the fly-through ring): "
+                         "gives the autopilot a range from the box width, to slow down and to "
+                         "commit; 0 = unknown")
+    ap.add_argument("--auto-speed", type=float, default=8.0, metavar="MPS",
+                    help="autopilot's cruise speed; an engagement entered faster keeps the speed it "
+                         "was entered at (up to --auto-speed-cap) instead of braking to this")
+    ap.add_argument("--auto-speed-cap", type=float, default=20.0, metavar="MPS",
+                    help="the highest speed an engagement entered fast keeps flying at")
+    ap.add_argument("--auto-lost-timeout", type=float, default=5.0, metavar="SEC",
+                    help="with no tracker box the autopilot flies straight on and resumes when a box "
+                         "is back; after this many seconds it hands control back (0 = never)")
+    ap.add_argument("--auto-log", metavar="CSV", help="write the autopilot's every command here")
     args = ap.parse_args()
 
     cam = (math.radians(args.cam_hfov), math.radians(args.cam_tilt))
@@ -499,6 +626,13 @@ def main():
     if args.mavlink != "none":
         tel = Telemetry(args.mavlink)
         tel.start()
+    auto = None
+    if tel is not None:
+        cfg = Config(v_max=args.auto_speed, v_cap=max(args.auto_speed, args.auto_speed_cap),
+                     target_width=args.target_size or None, lost_timeout=args.auto_lost_timeout)
+        auto = AutoFlight(tel, TrackerSource(tracker), Camera(*cam), cfg, log_path=args.auto_log,
+                          enabled=not args.no_auto)
+        auto.start()
 
     sized = args.size != "auto"
     win_w, win_h = (int(v) for v in args.size.split("x")) if sized else (960, 720)
@@ -553,6 +687,8 @@ def main():
                 if aiming and not snap["active"]:
                     draw_aim(canvas, snap["box"], TRACK_WIDTH)
                 draw_track(canvas, snap)
+                if auto is not None:
+                    draw_auto(canvas, auto.snapshot())
             if canvas.shape[:2] != perf.get("last_shape", canvas.shape[:2]):
                 perf["resizes"] = perf.get("resizes", 0) + 1
             perf["last_shape"] = canvas.shape[:2]

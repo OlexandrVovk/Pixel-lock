@@ -187,7 +187,7 @@ Switch **SB** (channel 7, `CH7 = SB` in the EdgeTX mixer), three positions:
    Sizes are in the tracker's pixels (the frame scaled to 640 px wide).
 3. **TRACK**: the box's content is captured and followed by the Vit+CSRT hybrid tracker from `cv/`
    (read `cv/AGENT_INSTRUCTIONS.md`: what it does, the evidence and its limits). Leaving TRACK
-   stops it.
+   stops it. In the air, TRACK also engages the pursuit autopilot, see "Autonomous pursuit".
 
 A two-position SB calibration from before still works (OFF / TRACK, no AIM stage); redo it with
 `python tools\rc_bridge.py --calibrate track` to get AIM. Key `t` starts/stops tracking without
@@ -222,6 +222,100 @@ target again; Vit alone kept its box at the exit point and caught the target whe
 None of them reports "lost". VitTrack in OpenCV 5.1 is not the implementation the tracker was
 validated with (4.10): boxes differ from the second frame on (by 0.7 px typically, completely in
 the hard cases), CSRT is identical. See `docs/devlog.md` for the details.
+
+## Autonomous pursuit
+
+With the quad in the air, **SB in TRACK** captures what is under the crosshair *and* hands the
+quad to the autopilot layer (`tools/autoflight.py`, maths in `tools/guidance.py`), which flies at
+the target. `./scripts/sim.sh --wipe` once after pulling this (new ArduPilot parameters:
+`GUID_TIMEOUT`, `WP_SPD_UP`, `WP_SPD_DN`).
+
+**How to fly it.** Arm and fly the quad towards the target with the crosshair on it. The camera
+looks 30 deg above the nose, so a target at your own height sits on the crosshair only with the nose
+~30 deg down (a fast dive); at a gentler pitch it is below the crosshair, and a tall target above
+the horizon is easier to hit. Put SB in TRACK: the OSD shows `AUTO PURSUIT 8.0 m/s 39 m`
+(speed, and the range when the target's size is known).
+
+**Entering from a fast manual flight.** The quad keeps the attitude and speed it had at the moment
+of the switch: ArduPilot resets its attitude target to *level* when it enters `GUIDED_NOGPS`, so the
+first command goes out together with the mode change and is the pitch, roll and climb rate you were
+flying; from there the commands fade into the autopilot's own over about a second. A quad entered
+at 60 km/h in ACRO keeps flying at 60 km/h (the speed is kept up to 20 m/s) and the target stays
+in view; the approach starts slowing down early enough to brake for a ring.
+
+**What it does.** The tracker's box becomes a line of sight in the world (camera tilt and the
+quad's attitude *at the moment the frame was taken* taken out), smoothed by an alpha-beta filter.
+Then, at 50 Hz, as a MAVLink `SET_ATTITUDE_TARGET` in `GUIDED_NOGPS` mode:
+
+- **yaw** to the azimuth of the target; **roll** stays 0 (the quad turns with its yaw);
+- **speed** through the pitch (a feed-forward `tan(pitch) = 0.0036 v^2`, like the drag: 19 deg at
+  10 m/s, plus feedback on the measured ground speed), cruising at 8 m/s or at the speed you
+  entered at if that was faster (up to 20 m/s, `--auto-speed-cap`), reduced while the target is off
+  to the side (none beyond 60 deg);
+- **climb**: vertical speed `v * tan(elevation)` sent as "thrust" (ArduCopter reads that field as a
+  climb rate: 0.5 holds altitude), so ArduPilot keeps its own altitude loop;
+- with a known target size (`./scripts/sim.sh --target-size 7.8`, the ring's outer diameter) the
+  range follows from the box width: the approach slows to 4 m/s, and inside 6 m the autopilot
+  **commits**: flies the last 2 s on the last heading (the target no longer fits the frame), then
+  reports `AUTO DONE`. Without a size it commits when the box covers half the frame width.
+
+**The autopilot follows the box you see.** It never judges the tracker's confidence: a box is used
+unless it means nothing geometrically (degenerate, centred outside the frame, collapsed into the image
+corner as CSRT does when the target leaves the view). So there is no "no target" refusal: after SB
+enters TRACK it waits for the capture (a `TRACKER ERROR` on the OSD says if the tracker cannot start)
+and flies at whatever box there is. When there is no box (the target left the view, a stalled
+tracker) the quad **flies straight on**, on the last heading with the speed and pitch it had and its
+altitude held (`AUTO NO BOX - STRAIGHT ON`), and picks the target up again by itself when a box is
+back. After 5 s without one it hands control back (`--auto-lost-timeout SEC`, 0 = never).
+
+**Control goes back to the pilot** (the vehicle is put in the mode the mode switch SC selects at
+that moment) when SB leaves TRACK, when any stick moves (more than 150 us from where it was one
+second after engagement: flipping SB and letting go of a sprung stick is not a takeover), when the
+fly-through is done, and after the lost timeout above. If ArduPilot leaves `GUIDED_NOGPS` by itself
+(a failsafe, or SC moved) the autopilot layer lets go and does not fight it.
+
+**What it still refuses**, on the OSD for 3 s (SB must go out of TRACK and back to try again), is
+only what cannot be flown: `AUTO: NOT ARMED`, `ON GROUND` (below 0.5 m and slower than 2 m/s: with
+the quad landed, ArduPilot would read a climb command as a take-off), `NO LINK` (no telemetry) and
+`RX LOSS` (ArduPilot's own failsafe is active). If the program dies mid-flight, ArduPilot's
+`GUID_TIMEOUT` (0.5 s) levels the quad. `--no-auto` (to `tools/fpv_view.py`) tracks without ever
+flying. Every command is logged to `~/.fpvsim/logs/autoflight.csv`.
+
+**Tests.** `python tools/test_guidance.py` (46 unit tests, standard library only: the camera
+geometry, derotation, quaternion and climb mapping, the pursuit and commit logic, the bumpless
+entry, the stick hand-over, the tracker health rules). `scripts/guide_eval.sh` starts the simulation headless and plays the pilot
+(`tools/guide_eval.py`): take off, fly to a start point, dive at the fly-through ring with the
+crosshair on it, flip SB, let go, score where the quad crossed the ring's plane:
+
+```bash
+./scripts/guide_eval.sh --source gt --name a                  # perfect tracker: the guidance alone
+./scripts/guide_eval.sh --source tracker --name b             # the real FPV view and tracker
+./scripts/guide_eval.sh --source gt --start-n 12 --start-alt 12 --name c   # 12 m off the axis, 12 m up
+./scripts/guide_eval.sh --source gt --event sticks --name d   # hand-over tests: sb_off sticks lost mode ground
+./scripts/guide_eval.sh --source gt --blind 1.5 --name f      # the box vanishes for 1.5 s mid-approach
+./scripts/guide_eval.sh --source gt --entry althold --name e  # enter from a manual mode at 11 m/s, nose 30 deg down
+```
+
+| Run (ring: 6.7 m hole, 3.1 m usable radius) | Crossed at | Speed |
+|---|---|---|
+| perfect tracker, from the axis / 12 m off and 12 m up / 10 m off and 3.5 m up | 0.06 / 0.27 / 0.06 m from the centre | ~5 m/s |
+| real tracker, same three starts (axis, offset, low) | 0.43 / 0.68 / 0.84 m | ~5 m/s |
+
+The real tracker's few tenths of a metre are the box's centre, not the guidance: the ring stands on
+legs, so its box reaches the ground and its centre is ~0.5 m below the centre of the hole (up to
+1.3 m off in one run: the real tracker varies from run to run).
+
+Entering from a manual mode (`--entry althold`: the pilot holds a 30 deg nose-down dive at 11 m/s
+with the pitch stick, then SB) is what a real flight looks like; the largest change of pitch from
+the moment of the switch:
+
+| | within 0.5 s | within 1 s | within 3 s |
+|---|---|---|---|
+| before the fix (the quad levelled itself) | 19.2 deg | 19.7 deg | 19.7 deg |
+| after the fix, perfect tracker | 2.0 deg | 4.3 deg | 6.4 deg |
+| after the fix, real tracker | 1.7 deg | 4.0 deg | 6.4 deg |
+
+![Pursuit of the ring](docs/img/autoflight_ring.jpg)
 
 ## Restarting a flight
 
@@ -302,3 +396,4 @@ D3D12 hard-froze Windows; do not enable it until the Intel graphics driver has b
 4. ✅ RadioMaster TX12 transmitter (USB) → UDP → SITL, textured ground
 5. ✅ World: race course, forest, village, roads and power line, parking, moving targets, fiducials
 6. ✅ Target tracking from the OSD (switch SB), evaluated against simulator ground truth
+7. ✅ Autonomous pursuit of the tracked target (SB in TRACK), scored on the fly-through ring

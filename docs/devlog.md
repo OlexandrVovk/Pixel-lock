@@ -1164,3 +1164,246 @@ the way through).
 Then the user asked for it three times smaller: `RING` is now centre 4.7 m up, inner radius 3.35 m
 (6.7 m across), tube radius 0.27 m; the legs and footings scale with the tube. In NED: N 0, E 60,
 D -4.7.
+
+## Stage 7: Autonomous pursuit of the tracked target (2026-12-29)
+
+### Goal
+
+The tracker already says where the target is in the image. Stage 7 makes the quad fly at it: SB in
+TRACK engages an autopilot layer that turns the tracker's box into attitude commands for
+ArduPilot. The user's plan: compute the flight vector, compare it with the target's centroid
+(taking the camera's tilt into account), derive pitch / roll / yaw / thrust errors, and send them
+to `GUIDED_NOGPS` as `SET_ATTITUDE_TARGET`, again on every new frame. The test target is the
+fly-through ring (6.7 m hole, 60 m east of the pad); after this come several rings in a row, then a
+generated track.
+
+Decisions the user took after my first reply: SB TRACK engages (no extra switch), a first version
+that flies at a static ring with the range from the box size, 8 m/s top speed, `GUID_TIMEOUT` 0.5 s.
+
+### What the ArduPilot source says (read before writing anything)
+
+| Fact (Copter 4.7.3) | What it changed |
+|---|---|
+| In `SET_ATTITUDE_TARGET` the `thrust` field is, by default, a **climb rate**: 0.5 holds altitude, up to `WP_SPD_UP` above and `WP_SPD_DN` below; real thrust needs `GUID_OPTIONS` bit 3 | No thrust controller to write: vertical = "go up/down", ArduPilot keeps its altitude loop. `WP_SPD_UP/DN` (2.5 / 1.5 m/s by default) went to 5 / 3 |
+| `GUID_TIMEOUT` defaults to 3 s: afterwards the attitude is levelled and the climb rate zeroed | 0.5 s: if the sender dies, the quad levels out quickly instead of keeping an old command for 3 s (24 m at 8 m/s) |
+| Only guided modes accept the message; the quaternion must be unit length; thrust must not be ignored (else `hold_position`) | type mask `0b00000111` (rates ignored), checked unit tests on the quaternion |
+| There is an aux switch function `GUIDED` (55) but none for `GUIDED_NOGPS` | The mode is set over MAVLink (`DO_SET_MODE`), and handed back the same way |
+
+### Design, and where it differs from the first idea
+
+1. **The error is an angle in the world, not a pixel offset.** Pixel -> ray in the camera frame ->
+   body (30 deg uptilt) -> NED with the quad's attitude **at the time the frame was taken**
+   (`Telemetry.att_at()` interpolates a history of ATTITUDE samples; `TargetTracker` now reports
+   when its frame arrived). A pixel stays the same direction in the sky whatever roll, pitch and yaw
+   the quad had. The unit test for that: a fixed point in the sky seen from 500 random attitudes
+   gives the same azimuth and elevation to 1e-6.
+2. **One camera gives a direction, not a distance.** So "fly to the point" became pure pursuit:
+   yaw to the azimuth, climb `v * tan(elevation)`, and a speed *policy* in place of a "thrust
+   error". For the ring the range comes from the box width and the known size
+   (`d = f * W / w`, f = 224 px at 640 px, 110 deg): the approach slows to 4 m/s and, inside 6 m, the
+   autopilot **commits**: the ring no longer fits the frame, so the last 2 s are flown on the last
+   heading.
+3. **Roll stays zero.** A quad flown FPV-style steers with yaw and pitch; roll would only fight
+   sideways drift, and that needs a velocity the "no GPS" mode does not have. Not needed in the
+   tests (no wind).
+4. **Fixed 50 Hz command stream** instead of one command per frame: the tracker runs at 30 Hz and
+   sometimes late; an alpha-beta filter on azimuth and elevation covers the gaps. (The telemetry
+   thread owns the MAVLink link and sends the newest command, so two threads never share it.)
+5. **Hand-over is the safety case.** SB out of TRACK, a stick moved (150 us from where it was at
+   engagement), the target lost for 0.5 s, or the fly-through done: the vehicle is put in the mode
+   the mode switch (SC) selects *now*. If ArduPilot leaves `GUIDED_NOGPS` itself (a failsafe, SC
+   moved) the layer lets go and never fights it. Refused on the ground, unarmed, with a dead link
+   or without a healthy target, with the reason on the OSD.
+6. **"Healthy" tracker output** is defined by the autopilot layer, since the tracker never says
+   "lost": a degenerate box, a box collapsed into the image edge (what CSRT does when the target
+   leaves the view, stage 6), a jump of more than 100 px between frames (unless it persists for 5),
+   or CSRT alone for more than 0.5 s.
+
+### Testing without a transmitter
+
+`tools/guide_eval.py` (started by `scripts/guide_eval.sh`, which boots the simulation headless and
+cleans up) plays the pilot through MAVLink and RC overrides: take off in GUIDED, go to a start point,
+dive at the ring with the nose pitched so the crosshair is on it, flip SB, let go. It scores where
+the quad crossed the ring's plane. Two sources: a perfect tracker (the ring's exact projection) to
+judge the guidance alone, and the real FPV view in a subprocess (camera, crosshair capture, Vit+CSRT,
+everything a user flies with).
+
+| Run | Crossed at (ring centre = 0) | Speed |
+|---|---|---|
+| perfect tracker, start on the axis, 6 m up | 0.06 m | 5.1 m/s |
+| perfect tracker, 12 m north, 12 m up | 0.27 m | 5.2 m/s |
+| perfect tracker, 10 m south, 3.5 m up | 0.06 m | 5.1 m/s |
+| real tracker, start on the axis | 0.43 m (0.06 m sideways, 0.43 m low) | 5.0 m/s |
+| real tracker, 12 m north, 12 m up | 0.68 m (0.68 m high) | 4.7 m/s |
+| real tracker, 10 m south, 3.5 m up | 0.84 m (0.81 m low) | 4.7 m/s |
+
+The hole's radius is 3.35 m; with the quad's half width about 3.1 m is usable. The real tracker's
+tenth of a metre extra is the *box*, not the guidance: the ring stands on legs, so its box reaches
+the ground and the box's centre sits ~0.5 m below the centre of the hole, and above it when seen
+from above. (A centroid is not the centre of a hole. Worth a picture in the article.)
+
+Hand-over, five scenarios, all passed: SB leaves TRACK, a stick is moved, the target vanishes, the
+mode is changed from outside (the layer must not fight it), and SB to TRACK on the ground (refused,
+`AUTO: TOO LOW`, mode untouched). Each ends with the vehicle in `ALT_HOLD`, the mode of the test's
+SC position, or untouched where ArduPilot decided.
+
+### Bugs found on the way
+
+- A unit test caught the tracker-health jump rule rejecting a jump for **one** frame instead of five:
+  it compared against the previous measurement, which was itself the rejected one, instead of the
+  last healthy one.
+- The harness could not arm: ArduPilot refuses with `Throttle (RC3) is not neutral` when the
+  scripted "transmitter" holds mid throttle before arming. Throttle is overridden only after arming.
+- The attitude arrives at 25-30 Hz although 50 Hz is requested with `MAV_CMD_SET_MESSAGE_INTERVAL`
+  (and position at 17-19 of 20). Interpolation and the 0.1 s extrapolation in `att_at()` cover it;
+  the camera-latency compensation (`cam_latency`, 30 ms) is a guess and was not tuned.
+
+### Not done, and limits of these numbers
+
+- Only a **static** target (the ring) was flown; the car, the SUV and the pedestrian are next.
+- Every run starts with a well-aimed dive; a poorly aimed capture (target well off the crosshair)
+  and the tracker losing the ring mid-flight are untested beyond the simulated loss above.
+- No wind, and ArduPilot flies on the simulator's own state (`AHRS_EKF_TYPE 10`), so the attitude is
+  perfect; real attitude noise, and the ground speed the pitch feedback uses (a no-GPS drone would
+  not have it), are not exercised.
+- Moving the autopilot layer off the viewer's process (so that a stuck window cannot starve it) is
+  not done.
+- After `AUTO DONE` the tracker keeps tracking until SB leaves TRACK, and its box fills the screen.
+
+### Notes for the article
+
+- `docs/img/autoflight_ring.jpg`: six frames of one run, from the dive to `AUTO DONE`.
+- Graph from `~/.fpvsim/guide_eval/*.csv` (az / el / range / commanded speed / box size against
+  time): the box grows from 24 to 600 px while the range estimate falls from 78 to 5 m.
+- The "thrust is a climb rate" finding and the ring-legs-bias finding are the two nice surprises.
+
+### Follow-up: the quad levelled itself on entry (2026-12-29)
+
+**The report.** Flying fast in ACRO (~60 km/h) with a strong nose-down pitch, the pilot finds an
+object, selects it, and SB in TRACK: the quad goes to `GUIDED_NOGPS`, levels itself, the pitch
+changes and the object that was in view is gone. Could the quad keep the attitude it had?
+
+**Why my tests missed it.** `guide_eval.py` put the quad in `GUIDED_NOGPS` *itself* before the dive
+and kept sending attitude commands, so the autopilot layer never had to take over from a manual
+mode. The first real flight did exactly that, and there were two causes:
+
+1. **ArduPilot resets its target on entry.** `ModeGuided::angle_control_start()` sets the attitude
+   target to roll 0, pitch 0 (current yaw only), body rates 0 and climb rate 0. With no command the
+   quad levels at once.
+2. **My code sent nothing until the heartbeat confirmed the new mode**, and the heartbeat comes once
+   a second: up to a second of "level, hold altitude" at the start of every engagement (and
+   `GUID_TIMEOUT` 0.5 s would have levelled it anyway).
+
+On top of that, the guidance capped the speed at 8 m/s, so a quad entered at 60 km/h was told to
+slow down to 29 km/h by pitching up ~20 deg, at once.
+
+**Reproduction first.** `guide_eval.py --entry althold`: the pilot holds the 30 deg dive with the
+pitch stick in ALT_HOLD (11 m/s), flips SB. The largest change of pitch from the moment of the
+switch: 19.2 deg within 0.5 s (the pitch went from -30 to -10 deg and stayed).
+
+**The fix, four parts.**
+1. The first attitude command goes out *together with* the mode change (one flush: mode first, then
+   the target), whatever the heartbeat says. The heartbeat only confirms the mode afterwards.
+2. **Bumpless start**: `Guidance.reset()` takes the entry roll, pitch and climb rate; the commands
+   start at exactly those and the difference to the guidance's own commands decays exponentially
+   (`blend_tau`, 1 s). A unit test checks the first command equals the entry attitude and that no
+   step above 1.5 deg appears on the way to the guidance's own value.
+3. **The entry speed is the cruise speed** (up to 20 m/s) instead of being cut to 8 m/s, and the
+   slow-down for a known-size target starts far enough out to brake from it at 3 m/s^2.
+4. **The pitch for a speed is now quadratic** (`tan(pitch) = 0.0036 v^2`, fitted to the sim: 19 deg
+   at 10 m/s, 14.6 deg at 8.3 m/s). The linear 1.9 deg per m/s of the first version would ask for
+   32 deg at 17 m/s where the quad needs about 45.
+
+**One more trap, found while thinking about the flow:** the stick takeover rule compared sticks with
+their position at engagement. A pilot who holds the pitch stick, flips SB and then lets go (the
+stick springs back 300 us) would have taken the quad back at once. For the first second after
+engagement the reference now follows the sticks.
+
+| `--entry althold`, 30 deg dive at 11 m/s | Pitch change within 0.5 s / 1 s / 3 s | Crossed at |
+|---|---|---|
+| before the fix | 19.2 / 19.7 / 19.7 deg | 0.07 m |
+| perfect tracker | 2.0 / 4.3 / 6.4 deg | 0.08 m |
+| perfect tracker, stick released 0.3 s after takeover | 2.2 / 4.6 / 6.9 deg | 0.09 m |
+| real tracker | 1.7 / 4.0 / 6.4 deg | 0.26 m |
+
+The 4-6 deg that remain after a second are the autopilot braking from 11 to its cruise, smoothly.
+Regression: the earlier run and all five hand-over scenarios still pass. In one real-tracker run
+from a start 12 m up the crossing was 1.3 m above the centre (it was 0.7 m in the first run of the
+same scenario): the tracker varies from run to run, within the 3.1 m usable radius.
+
+**Limits.** The test pilot flies ALT_HOLD, not ACRO (holding a pitch in ACRO means closing a loop on
+the sticks; the transition into `GUIDED_NOGPS` is the same from any manual mode). Letting go of a
+stick *before* the autopilot takes over would level a self-levelling mode like ALT_HOLD by itself,
+nothing the autopilot can do about it; in ACRO a released stick keeps the attitude. And the
+autopilot still *changes* the attitude after the first moment, because following the target needs
+it; it just does so smoothly now.
+
+**For the article:** an assumption my own test bench hid ("the vehicle is already in the mode"), and
+a number that makes the point: 19 deg in half a second versus 2.
+
+### Follow-up: "AUTO: NO TARGET" on a second attempt (2026-12-29)
+
+The user saw `AUTO: NO TARGET` with SB in TRACK. Reading the code: `NO TARGET` means no healthy box
+within 2 s of SB entering TRACK, and there was a real defect behind it. The tracker-health check
+rejects a box that jumps more than 100 px from the **last healthy box**, and that reference was only
+cleared when something polled an inactive tracker, which nothing does while SB is out of TRACK. So
+after one engagement (say the ring's box filling the frame, centre ~100 px from the crosshair), SB out
+of TRACK and back captured a new target at the crosshair, the check called it a jump, the box was
+"unhealthy" for the next frames, and the autopilot layer refused at once.
+
+Fixed: the tracker counts captures (`session`) and the health check forgets everything on a new one;
+and an unhealthy first result now gets the same 2 s to settle as a missing one (`WAIT`), instead of an
+instant refusal. Two unit tests failed before the fix and pass now (43 tests in all). The tracker
+itself loads in 0.03 s and captures in 0.01 s, so a slow start was not the cause.
+
+`guide_eval.py --repeat` (SB out of TRACK and back after the pass, in the same viewer session) was
+added to check this end to end; it has not been run yet (the user's simulation was running).
+
+### Follow-up: the autopilot follows the box, always (2026-12-29)
+
+**The report.** Every `AUTO: NO TARGET` came with the tracker's box sitting on the object the pilot
+wanted. So the tracker was fine and the *autopilot layer's own verdict* was wrong. My first
+explanation (a stale "last healthy box" making the first box of a second capture look like a jump)
+was one real way to get there, but the principle was the problem: a second opinion on the tracker's
+confidence, written by me, that the pilot cannot see or argue with. The recorded tracker runs also
+showed `csrt-hold` (the hybrid's "Vit not confident" state) for 39-68 % of the frames in two of the
+scenarios, so rules built on it were going to misfire on small, low-contrast targets.
+
+**The new principle: the autopilot follows the box the pilot sees.**
+- `TrackerSource` no longer judges confidence: no `csrt-hold` grace, no jump rule. A box is dropped
+  only when it is geometrically meaningless (degenerate, centre outside the frame, collapsed into the
+  frame's corner).
+- Jumps are bounded in the guidance instead (`innovation_max`, 25 deg per box on the line of sight):
+  a tracker that re-initialises or picks another object is followed at a limited rate, not with a
+  whip of the quad.
+- No `NO TARGET` any more: after SB enters TRACK the layer waits for the capture, however long, and
+  engages on any valid box.
+- **No box** (target left the view, tracker stalled): the quad **flies straight on** (last heading,
+  the speed and pitch of the last pursuit, altitude held) instead of levelling out and instead of
+  handing control back after 0.5 s; pursuit resumes by itself when a box is back. Control goes back
+  to the pilot after 5 s without one (`--auto-lost-timeout`, 0 = never). The OSD says
+  `AUTO NO BOX - STRAIGHT ON` in a warning colour, not an error.
+- `TOO LOW` (below 2 m) became `ON GROUND` (below 0.5 m and slower than 2 m/s): low flying over a
+  field is normal FPV. The guidance still never descends below 1 m on its own.
+- What remains refused is what cannot be flown at all: not armed, on the ground (ArduPilot reads a
+  positive climb command on a landed quad as a take-off), no telemetry, ArduPilot's RC failsafe.
+  The pilot's own overrides (SB out of TRACK, a moved stick, SC changing the mode) are not errors and
+  stay.
+
+**Checked in the simulator.**
+
+| Scenario | Result |
+|---|---|
+| the box vanishes for 1.5 s, 56 m from the ring | state `lost`, flies straight on; box back: `pursuit` again by itself; through the ring, 0.12 m from the centre |
+| the box vanishes for good | after 3 s still in `GUIDED_NOGPS`, flying straight at 11.9 m/s, pitch -23 deg; handed back to `ALT_HOLD` at 5 s |
+| real tracker, manual entry, then SB out and in again in the same session | passes the ring (0.37 m), the second capture engages (`AUTO ENGAGED`) |
+| manual entry (ALT_HOLD, 11 m/s), perfect tracker | pitch change 2.2 deg in 0.5 s, through the ring (0.08 m) |
+| SB off / stick moved / mode changed from outside / SB on the ground | hand-over to `ALT_HOLD` / hand-over / lets go without fighting / refused `ON GROUND`, mode untouched |
+
+46 unit tests (the old rule tests were rewritten to the new principle: a `csrt-hold` box is trusted
+for five seconds, a jumping box is healthy, `WAIT` is the only answer while there is no capture).
+
+**What this does not cover.** A tracker that follows the *wrong* object with a confident box is
+followed too: the pilot sees the box and takes over with a stick or SB. And flying straight on for
+five seconds with no box is a choice; `--auto-lost-timeout 0` removes the time limit, a smaller
+value shortens it.
