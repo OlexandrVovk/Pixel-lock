@@ -22,6 +22,13 @@ d 1
 illum 1
 map_Kd ../materials/textures/roof_tiles.png
 
+newmtl chimney
+Ka 0.500 0.280 0.220
+Kd 0.500 0.280 0.220
+Ks 0 0 0
+d 1
+illum 1
+
 newmtl wall_white
 Ka 1.000 1.000 1.000
 Kd 1.000 1.000 1.000
@@ -90,4 +97,61 @@ Kd 0.620 0.700 0.760
 Ks 0 0 0
 d 1
 illum 1
+
+newmtl fence
+Ka 0.550 0.420 0.280
+Kd 0.550 0.420 0.280
+Ks 0 0 0
+d 1
+illum 1
+
+newmtl shed
+Ka 0.450 0.330 0.220
+Kd 0.450 0.330 0.220
+Ks 0 0 0
+d 1
+illum 1
+
+newmtl lamp_pole
+Ka 0.200 0.200 0.220
+Kd 0.200 0.200 0.220
+Ks 0 0 0
+d 1
+illum 1
+
+newmtl lamp
+Ka 0.950 0.920 0.700
+Kd 0.950 0.920 0.700
+Ks 0 0 0
+d 1
+illum 1
+
+newmtl glass_panel
+Ka 0.550 0.700 0.750
+Kd 0.550 0.700 0.750
+Ks 0 0 0
+d 1
+illum 1
+
+newmtl bench
+Ka 0.500 0.350 0.200
+Kd 0.500 0.350 0.200
+Ks 0 0 0
+d 1
+illum 1
+
+newmtl sign
+Ka 0.100 0.350 0.750
+Kd 0.100 0.350 0.750
+Ks 0 0 0
+d 1
+illum 1
+
+newmtl cobble
+Ka 1.000 1.000 1.000
+Kd 1.000 1.000 1.000
+Ks 0 0 0
+d 1
+illum 1
+map_Kd ../materials/textures/cobble.png
 

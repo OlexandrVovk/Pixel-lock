@@ -996,3 +996,171 @@ template from a crop twice the box (8x8 px) upscaled to 128x128. On the `suv` cl
 VitTrack grows the box to the target's real size by itself (IoU 0.72 from a 4 px start), while CSRT
 keeps the size it was given. Caveat: a plain grass background without look-alikes; small boxes on
 cluttered backgrounds are untested.
+
+## GPU rendering for the FPV camera (2026-12-22)
+
+### Why look at the GPU again
+
+On CPU rendering (llvmpipe) Gazebo spends ~2 cores on a 640x480 camera, ~3.3 on 1280x720 and ~5 on
+1920x1080, where the simulation stalls to a real-time factor of 0.2 every few seconds. The first
+GPU attempt (stage 1) hard-froze the laptop, so this time it went step by step, each risky step
+only after the user's go-ahead.
+
+### Steps
+
+1. **Driver first.** The Intel Arc 140T still had 32.0.101.8801, the driver of the freeze. The user
+   updated to 32.0.101.9261 (Dec 2026) and rebooted.
+2. **Read-only checks.** `glxinfo` and `eglinfo -p surfaceless` with `GALLIUM_DRIVER=d3d12` both
+   report `D3D12 (Intel(R) Arc(TM) Graphics)`, OpenGL 4.6; without the variable, llvmpipe.
+3. **One headless Gazebo server, camera only, ~30 s, cleanup verified.** With the default `ogre2`
+   engine the GPU was used (`GL_RENDERER = D3D12 (Intel(R) Arc(TM) Graphics)` in `ogre2.log`), but
+   after ~9 s the server segfaulted inside `libd3d12core.so`, in
+   `Ogre::GL3PlusAsyncTextureTicket::downloadFromGpu`: reading the rendered frame back to the CPU.
+   The rest of the system was fine. Similar ogre2 + D3D12 crashes on WSLg are known upstream
+   (gz-rendering #852, gz-sim #2029, #3335); the workaround there is Ogre 1.x.
+4. **Ogre 1.x for sensors** (`<render_engine>ogre</render_engine>`): correct frames (textures,
+   trees, gates, the ArUco board), no crash while running.
+
+| Camera | CPU (llvmpipe) | GPU (Arc, Ogre 1.x) |
+|---|---|---|
+| 640x480 | 60 fps, ~2 cores | 57.7 fps, ~0.6 core |
+| 1280x720 | ~55 fps, ~3.3 cores | 53.5 fps (60 in sim time), ~0.6 core |
+| 1920x1080 | 39-47 fps, ~5 cores, RTF stalls to 0.2 | 56.7 fps, ~0.7 core, RTF 1.0 |
+
+### A 600 MB surprise
+
+On D3D12, Gazebo still segfaults in its orderly shutdown (after SIGINT). Harmless for the run, but
+WSL's crash collector (`/proc/sys/kernel/core_pattern` = `|/wsl-capture-crash ...`) saved a full
+~600 MB dump to `%LOCALAPPDATA%\Temp\wsl-crashes` every time: 3.8 GB after a few tests. `ulimit -c`
+does not stop it (tested with a deliberately crashed `sleep`, both `0` and the kernel's special
+value `1`). The fix is to skip the shutdown: with `--gpu`, `sim.sh` stops Gazebo with SIGKILL,
+which never dumps core, and the server has nothing to save.
+
+### What `sim.sh --gpu` does
+
+- `GALLIUM_DRIVER=d3d12`, and a copy of the world with `ogre` as the sensors' render engine in
+  `~/.fpvsim/override` (the repo's world is unchanged).
+- Refuses `--view gazebo|both`: the GPU is only for the server-side camera, never the GUI that
+  froze the machine.
+- SIGKILL for Gazebo at the end, as above.
+
+Not done yet: a full flight session with `--gpu` (SITL, FPV window, RC, tracking), and checking
+that the rotor visibility mask still hides the propellers from the camera under Ogre 1.x.
+
+### Notes for the article
+
+- The table above, and the stack trace ending in `libd3d12core.so` as the "it renders, then dies"
+  moment.
+- The crash-dump folder growing by 600 MB per test.
+
+## More to fly through: farm, bando, industrial yard, tower (2026-12-29)
+
+### Goal
+
+The user asked for a more detailed world with new objects. The field between the areas was empty
+grass, and the south-west and north-east were blank.
+
+### What was added (all in `tools/make_world.py`, still no external assets)
+
+- **Farm** (south-west): wheat as a 0.9 m block without collision (you skim through it), two
+  ploughed fields with furrows in different directions, a meadow with round hay bales, dirt
+  tracks with wheel ruts, a farmyard with a house, a machine shed, a 16 m silo, a hay trailer and
+  a post-and-rail fence. A **tractor** drives round the ploughed field on the tracks.
+- **Pond**: water, a sandy bank, reeds (left clear at the jetty), a jetty and a rowing boat.
+- **Bando**: an abandoned three-storey concrete frame, the classic FPV freestyle spot. Holes
+  through both floors to fly up through, windows and doorways, half a roof, columns with rebar
+  sticking out, graffiti drawn with OpenCV, rubble and a burnt-out car. Slabs and walls got
+  bottom faces (`Mesh.box(bottom=True)`): until now every box skipped its underside because it was
+  never seen.
+- **Industrial yard** (north-east): a corrugated half-cylinder hangar open at both ends (collision
+  as 14 rotated boxes along the arch, so `collision_xml` learned roll/pitch), fuel tanks with
+  pipes, barrels (some knocked over), a container yard with stacks of 1-3 containers in seven
+  colours with aisles to fly along, and a 15 m gantry crane with a trolley and a hook over the
+  cross aisle.
+- **Radio tower** (north): 45 m triangular lattice in red and white sections, panel antennas, a
+  dish, a beacon mast, three guy wires to concrete anchors 22 m out (thin, with collisions: a
+  classic FPV hazard), a fenced base and an equipment hut.
+- **Village details**: fenced yards with a gate gap at each door, garden sheds, chimneys, street
+  lamps with arms over the street, a bus stop at the junction, a paved plaza with benches and
+  lamps around the AprilTag pad, a chapel with a bell tower. A **delivery van** drives up and down
+  the street keeping right, a **second pedestrian** walks round the plaza.
+- **Bushes and rocks**: ~380 bushes and ~140 rocks over the open field, so speed and height read
+  better at low altitude; larger ones have collisions.
+
+The village keeps its old layout: the new details draw from their own random stream, and the
+original calls to the village's generator happen in the same order. The scattered trees did move,
+because the new areas are now excluded from where they may grow.
+
+### Checks
+
+- All models and the world pass `gz sdf -k`.
+- Twelve fixed cameras rendered on CPU in one headless run (farm, farmyard, pond, bando outside
+  and inside, hangar, containers, tower, village street, plaza, start looking north and south):
+  everything where it should be, no new warnings in the Gazebo log, RTF 1.0.
+- Camera rate on CPU, 640x480 at 60 Hz, one server per pose, world without the quad:
+
+| Pose | Camera | Gazebo |
+|---|---|---|
+| 5 m above the pad, looking north (the pose of the earlier measurements) | 60 fps (sim time) | ~2.5 cores |
+| 40 m up, most of the world in view | 60 fps | ~2.7 cores |
+| Low over the village street | 60 fps | ~2.6 cores |
+
+The world went from ~27,000 to ~57,000 triangles; Gazebo costs about half a core more on CPU, and
+the camera keeps 60 fps.
+
+Not re-run: `tools/track_eval.py`. Its scenarios still work (the figure-eight field and the road
+are unchanged), but the backgrounds now contain the new objects, so its numbers may move a little.
+
+### Notes for the article
+
+- The new `docs/img/world_map.png`, and `docs/img/world_views.jpg` (the twelve views above).
+- Flying through the bando and the hangar is the obvious video clip for this part.
+
+### Roads flickering on the GPU (2026-12-29)
+
+The user saw the roads and asphalt flicker with `--gpu`, as if the grass wanted to show through.
+The cover lies flat 3-9 cm above the grass (roads 8 cm), and the grass was **one 4 km quad of
+two triangles**; the main road one 840 m quad.
+
+Trying to reproduce it (with the user's go-ahead for headless GPU runs): fixed cameras over roads,
+parking, tracks and the plaza from 2 m to 150 m, and a camera flying along the road at 10 m and
+15 m/s, on CPU (ogre2) and on the GPU (Ogre 1.x). No grass came through in any frame. On paper the
+depth buffer is not the problem either: with a 24-bit buffer and the near plane at 0.05 m, 8 cm
+of separation holds for tens of kilometres at grazing angles.
+
+What the scene did have is the textbook GPU trigger: huge triangles lying on the ground. When the
+camera is low, their vertices are kilometres outside the view, and real GPUs interpolate depth
+over such triangles with much less care than llvmpipe does. So, without a reproduction:
+
+- the ground is now a grid of 50 m cells (12,800 triangles, generated by `make_world.py`);
+- roads, the driveway, fields, the farmyard and the industrial apron are cut into ~20 m pieces
+  (`strip()`, `flat()`), with continuous texture coordinates, so they look the same;
+- the FPV camera's near plane went from 0.05 m to 0.1 m, which doubles depth precision. On the
+  ground the nearest grass in view is ~0.17 m away, so nothing visible is clipped.
+
+(This was also the first report from real flights with `--gpu`: SITL, the FPV window and the
+transmitter work in that mode.) Frames on CPU and GPU after the change look like before. Whether the flicker is gone is for the
+next flight to show; if not, a screenshot (`s` in the FPV window) of the moment will say more.
+
+The next flight confirmed it: the flicker is gone.
+
+## A ring for autonomous flights (2026-12-29)
+
+The next story is autonomous flight to an object selected on the OSD, and the user asked for a
+huge ring to fly through as a test target. `gen_ring()` in `make_world.py`:
+
+- a torus with a 20 m inner diameter and a 1.6 m thick tube, centre 14 m up, 60 m east of the pad,
+  axis along x (fly through heading east or west); eight orange and white stripes, so it is easy
+  to pick out for CV; two steel legs on concrete footings;
+- collisions: 24 cylinders along the tube, plus the legs;
+- placement: open grass with a straight approach from the start, 12+ m from the power line, and
+  out of view of the `track_eval.py` cameras (figure-eight and road scenarios);
+- geometry in one constant, `RING` (centre, inner radius, tube radius, axis yaw), also written into
+  the model's description. In ArduPilot's NED frame with home at the pad: N 0, E 60, D -14.
+
+Checked: SDF valid, rendered on CPU from the start, from the side and along its axis (open all
+the way through).
+
+Then the user asked for it three times smaller: `RING` is now centre 4.7 m up, inner radius 3.35 m
+(6.7 m across), tube radius 0.27 m; the legs and footings scale with the tube. In NED: N 0, E 60,
+D -4.7.

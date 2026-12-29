@@ -95,7 +95,9 @@
           <visibility_mask>1073741821</visibility_mask>
           <horizontal_fov>1.92</horizontal_fov>
           <image><width>640</width><height>480</height><format>R8G8B8</format></image>
-          <clip><near>0.05</near><far>1500</far></clip>
+          <!-- near 0.1: depth precision (z-fighting of roads on the GPU); on the ground the
+               nearest grass in view is ~0.17 m away, so nothing visible is clipped. -->
+          <clip><near>0.1</near><far>1500</far></clip>
         </camera>
       </sensor>
 

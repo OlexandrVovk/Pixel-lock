@@ -74,11 +74,20 @@
     <include><uri>model://fpv_forest</uri></include>
     <include><uri>model://fpv_course</uri></include>
     <include><uri>model://fpv_markers</uri></include>
+    <include><uri>model://fpv_farm</uri></include>
+    <include><uri>model://fpv_bando</uri></include>
+    <include><uri>model://fpv_industry</uri></include>
+    <include><uri>model://fpv_tower</uri></include>
+    <include><uri>model://fpv_ring</uri></include>
+    <include><uri>model://fpv_scatter</uri></include>
     <!-- Moving CV targets (PathFollower plugin, no collisions). -->
     <include><uri>model://fpv_car_red</uri></include>
     <include><uri>model://fpv_car_blue</uri></include>
     <include><uri>model://fpv_suv</uri></include>
     <include><uri>model://fpv_walker</uri></include>
+    <include><uri>model://fpv_walker2</uri></include>
+    <include><uri>model://fpv_tractor</uri></include>
+    <include><uri>model://fpv_van</uri></include>
 
     <!-- Quad on the pad, nose north. Collision box bottom is 0.02 m below the origin. -->
     <include>
