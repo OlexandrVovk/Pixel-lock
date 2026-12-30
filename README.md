@@ -228,7 +228,8 @@ the hard cases), CSRT is identical. See `docs/devlog.md` for the details.
 With the quad in the air, **SB in TRACK** captures what is under the crosshair *and* hands the
 quad to the autopilot layer (`tools/autoflight.py`, maths in `tools/guidance.py`), which flies at
 the target. `./scripts/sim.sh --wipe` once after pulling this (new ArduPilot parameters:
-`GUID_TIMEOUT`, `WP_SPD_UP`, `WP_SPD_DN`).
+`GUID_OPTIONS` 8, `GUID_TIMEOUT`, `MOT_HOVER_LEARN` 0; the autopilot layer sets `GUID_OPTIONS`
+itself if it is missing).
 
 **How to fly it.** Arm and fly the quad towards the target with the crosshair on it. The camera
 looks 30 deg above the nose, so a target at your own height sits on the crosshair only with the nose
@@ -238,26 +239,37 @@ the horizon is easier to hit. Put SB in TRACK: the OSD shows `AUTO PURSUIT 8.0 m
 
 **Entering from a fast manual flight.** The quad keeps the attitude and speed it had at the moment
 of the switch: ArduPilot resets its attitude target to *level* when it enters `GUIDED_NOGPS`, so the
-first command goes out together with the mode change and is the pitch, roll and climb rate you were
-flying; from there the commands fade into the autopilot's own over about a second. A quad entered
-at 60 km/h in ACRO keeps flying at 60 km/h (the speed is kept up to 20 m/s) and the target stays
-in view; the approach starts slowing down early enough to brake for a ring.
+first command goes out together with the mode change and is the pitch and roll you were flying, and
+the velocity it wants starts at the one you had; from there everything fades into the autopilot's
+own over about a second. A quad entered at 60 km/h in ACRO keeps flying at 60 km/h (the speed is
+kept up to 20 m/s) and the target stays in view.
 
 **What it does.** The tracker's box becomes a line of sight in the world (camera tilt and the
-quad's attitude *at the moment the frame was taken* taken out), smoothed by an alpha-beta filter.
-Then, at 50 Hz, as a MAVLink `SET_ATTITUDE_TARGET` in `GUIDED_NOGPS` mode:
+quad's attitude *at the moment the frame was taken* taken out), smoothed by an alpha-beta filter
+that leaves out boxes jumping implausibly far from the prediction. Then, at 50 Hz, the *velocity
+vector* is steered onto that line of sight, as a pilot flies at something:
 
-- **yaw** to the azimuth of the target; **roll** stays 0 (the quad turns with its yaw);
-- **speed** through the pitch (a feed-forward `tan(pitch) = 0.0036 v^2`, like the drag: 19 deg at
-  10 m/s, plus feedback on the measured ground speed), cruising at 8 m/s or at the speed you
-  entered at if that was faster (up to 20 m/s, `--auto-speed-cap`), reduced while the target is off
-  to the side (none beyond 60 deg);
-- **climb**: vertical speed `v * tan(elevation)` sent as "thrust" (ArduCopter reads that field as a
-  climb rate: 0.5 holds altitude), so ArduPilot keeps its own altitude loop;
+- the **desired velocity** is horizontal `v * cos(elevation)` along the azimuth and vertical
+  `horizontal speed * tan(elevation)`, so the flight path angle equals the line-of-sight angle
+  whatever the speed; the speed `v` is 8 m/s, or the speed you entered at if that was faster (up to
+  20 m/s, `--auto-speed-cap`), and drops while the target is off to the side (none beyond 60 deg);
+- a **velocity controller** (P and I, with a drag feed-forward; the vertical axis has its own higher
+  gains) turns the velocity error into an acceleration, the thrust vector that makes it
+  (`T = a - g + drag`) gives the **roll, pitch and thrust**, and the yaw goes to the azimuth. The
+  thrust field of `SET_ATTITUDE_TARGET` is real thrust (`GUID_OPTIONS` bit 3), normalised to the
+  hover thrust: ArduPilot's own climb-rate loop (3 m/s, 1 m/s^2 here) is out of the picture, so
+  nothing in the vertical channel is capped at a climb rate;
+- the pitch is held inside a **window that keeps the whole box in the frame**: the camera looks 30 deg
+  above the nose, so a target below the horizon is only visible while the nose is down; the
+  tracker's box inflates and drifts near the frame's edge;
 - with a known target size (`./scripts/sim.sh --target-size 7.8`, the ring's outer diameter) the
-  range follows from the box width: the approach slows to 4 m/s, and inside 6 m the autopilot
-  **commits**: flies the last 2 s on the last heading (the target no longer fits the frame), then
-  reports `AUTO DONE`. Without a size it commits when the box covers half the frame width.
+  range follows from the box width and the approach slows to 4 m/s for a target at or above the
+  horizon (for a target 10 deg or more below it there is no slowing down: braking tilts the nose
+  up and loses the picture). The autopilot **commits** when the box fills a fifth of the frame
+  (about 12 m from the ring: the box is good to 0.1 deg there and 8-15 deg off a few metres
+  later): it flies the rest on the last good line of sight (2 s at least, long enough for the range
+  there was), then reports `AUTO DONE`. Without a size it commits at half the frame. A target that
+  reaches the frame's edge or vanishes close by commits too.
 
 **The autopilot follows the box you see.** It never judges the tracker's confidence: a box is used
 unless it means nothing geometrically (degenerate, centred outside the frame, collapsed into the image
@@ -281,9 +293,11 @@ the quad landed, ArduPilot would read a climb command as a take-off), `NO LINK` 
 `GUID_TIMEOUT` (0.5 s) levels the quad. `--no-auto` (to `tools/fpv_view.py`) tracks without ever
 flying. Every command is logged to `~/.fpvsim/logs/autoflight.csv`.
 
-**Tests.** `python tools/test_guidance.py` (46 unit tests, standard library only: the camera
-geometry, derotation, quaternion and climb mapping, the pursuit and commit logic, the bumpless
-entry, the stick hand-over, the tracker health rules). `scripts/guide_eval.sh` starts the simulation headless and plays the pilot
+**Tests.** `python tools/test_guidance.py` (63 unit tests, standard library only: the camera
+geometry, derotation, quaternion, the pursuit, window and commit logic, the bumpless entry, the stick
+hand-over, the tracker rules, and ten closed-loop flights on a point-mass quad with gravity, drag,
+lags and a delayed velocity, including one with a hover thrust, drag and delay that are wrong).
+`scripts/guide_eval.sh` starts the simulation headless and plays the pilot
 (`tools/guide_eval.py`): take off, fly to a start point, dive at the fly-through ring with the
 crosshair on it, flip SB, let go, score where the quad crossed the ring's plane:
 
@@ -291,19 +305,26 @@ crosshair on it, flip SB, let go, score where the quad crossed the ring's plane:
 ./scripts/guide_eval.sh --source gt --name a                  # perfect tracker: the guidance alone
 ./scripts/guide_eval.sh --source tracker --name b             # the real FPV view and tracker
 ./scripts/guide_eval.sh --source gt --start-n 12 --start-alt 12 --name c   # 12 m off the axis, 12 m up
+./scripts/guide_eval.sh --source gt --start-alt 40 --trigger-speed 6 --aim-px 60 --name h   # 40 m above the ring
+./scripts/guide_eval.sh --source gt --entry althold --roll-stick 1580 --aim-px 80 --trigger-speed 6 --name s   # sliding sideways
 ./scripts/guide_eval.sh --source gt --event sticks --name d   # hand-over tests: sb_off sticks lost mode ground
 ./scripts/guide_eval.sh --source gt --blind 1.5 --name f      # the box vanishes for 1.5 s mid-approach
 ./scripts/guide_eval.sh --source gt --entry althold --name e  # enter from a manual mode at 11 m/s, nose 30 deg down
 ```
 
-| Run (ring: 6.7 m hole, 3.1 m usable radius) | Crossed at | Speed |
+| Run (ring: 6.7 m hole, 3.1 m usable radius), final version | Crossed at | Speed there |
 |---|---|---|
-| perfect tracker, from the axis / 12 m off and 12 m up / 10 m off and 3.5 m up | 0.06 / 0.27 / 0.06 m from the centre | ~5 m/s |
-| real tracker, same three starts (axis, offset, low) | 0.43 / 0.68 / 0.84 m | ~5 m/s |
+| perfect tracker: level / 25 m up / **40 m up** / sliding sideways at 2.3 m/s | 0.08 / 0.01 / **0.04** / 0.05 m | 3 / 9 / 17 / 6 m/s |
+| real tracker: level / 12 m off, 12 m up / 10 m off, 3.5 m low | 0.54 / 0.38 / 0.74 m | 2-3 m/s |
+| real tracker, manual entry, then SB out and back in | 0.26 m, second capture engages | 3 m/s |
+| real tracker, **25 m up** | 5.3 m high (not through); an earlier run of the same: 1.1 m | 0.1 m/s |
+| real tracker, **40 m up** | 2.6 m high (through, barely) | 1.8 m/s |
 
-The real tracker's few tenths of a metre are the box's centre, not the guidance: the ring stands on
-legs, so its box reaches the ground and its centre is ~0.5 m below the centre of the hole (up to
-1.3 m off in one run: the real tracker varies from run to run).
+For the record, the first version (climb rate through ArduPilot's loop) crossed the ring **29.6 m
+too high** from 40 m up. The real tracker is the weak link from above: seen from a steep angle the
+ring's box inflates (twice its size 26 m out) and its centre drifts, so the elevation is read
+8 deg too shallow; the commit then flies a shallow line and the quad runs out of speed short of
+the ring. Level and offset approaches are fine. With a perfect tracker nothing of this shows.
 
 Entering from a manual mode (`--entry althold`: the pilot holds a 30 deg nose-down dive at 11 m/s
 with the pitch stick, then SB) is what a real flight looks like; the largest change of pitch from
@@ -312,8 +333,10 @@ the moment of the switch:
 | | within 0.5 s | within 1 s | within 3 s |
 |---|---|---|---|
 | before the fix (the quad levelled itself) | 19.2 deg | 19.7 deg | 19.7 deg |
-| after the fix, perfect tracker | 2.0 deg | 4.3 deg | 6.4 deg |
-| after the fix, real tracker | 1.7 deg | 4.0 deg | 6.4 deg |
+| now, perfect tracker | 2.9 deg | 6.6 deg | 8.3 deg |
+| now, real tracker | 2.6 deg | 6.5 deg | 8.6 deg |
+
+(the 6-8 deg after a second are the autopilot braking from the entry speed, smoothly)
 
 ![Pursuit of the ring](docs/img/autoflight_ring.jpg)
 

@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from types import SimpleNamespace  # noqa: E402
 
 from autoflight import AutoFlight, TrackerSource  # noqa: E402
-from guidance import (Camera, Config, Guidance, Measurement, climb_to_thrust, euler_to_quat,  # noqa: E402
+from guidance import (Camera, Config, Guidance, Measurement, dcm, euler_to_quat,  # noqa: E402
                       los_to_pixel, pixel_to_los, wrap_pi)
 
 FW, FH = 640, 480
@@ -98,111 +98,191 @@ class Quaternion(unittest.TestCase):
         self.assertAlmostEqual(yaw, D(130), places=9)
 
 
-class Thrust(unittest.TestCase):
-    def test_climb_rate_mapping(self):
-        self.assertEqual(climb_to_thrust(0.0, 5.0, 3.0), 0.5)          # exactly 0.5: hold altitude
-        self.assertAlmostEqual(climb_to_thrust(5.0, 5.0, 3.0), 1.0)
-        self.assertAlmostEqual(climb_to_thrust(2.5, 5.0, 3.0), 0.75)
-        self.assertAlmostEqual(climb_to_thrust(-3.0, 5.0, 3.0), 0.0)
-        self.assertAlmostEqual(climb_to_thrust(-1.5, 5.0, 3.0), 0.25)
-        self.assertEqual(climb_to_thrust(99.0, 5.0, 3.0), 1.0)         # clamped
-
-
 def make_measurement(t, az, el, att, bw=30.0, bh=30.0, healthy=True):
     u, v = los_to_pixel(az, el, FW, FH, att, CAM)
     return Measurement(t, u, v, bw, bh, FW, FH, healthy)
 
 
+def speed_of(vel):
+    return math.sqrt(sum(c * c for c in vel))
+
+
 class Pursuit(unittest.TestCase):
+    """Single-step behaviour of the guidance (the closed loop is below, on a point-mass quad)."""
+
     def setUp(self):
         self.cfg = Config(cam_latency=0.0)
         self.g = Guidance(self.cfg, CAM)
         self.att = (0.0, 0.0, D(30))
         self.at = lambda t: self.att
 
-    def step(self, t, meas, speed=0.0, alt=10.0):
-        return self.g.update(t, meas, self.at, self.att, speed, alt)
+    def step(self, t, meas, vel=(0.0, 0.0, 0.0), alt=10.0, g=None, att=None):
+        at = (lambda tt: att) if att else self.at
+        return (g or self.g).update(t, meas, at, att or self.att, vel=vel, alt=alt)
 
-    def test_yaw_follows_the_azimuth_and_pitch_points_the_nose_down_to_go(self):
-        t, cmd = 0.0, None
-        for k in range(60):
+    def run_for(self, seconds, az=D(35), el=0.0, vel=(0.0, 0.0, 0.0), att=None, g=None, **kw):
+        cmd = None
+        for k in range(int(seconds * 50)):
             t = k * 0.02
-            cmd = self.step(t, make_measurement(t, D(35), D(0), self.att))
+            cmd = self.step(t, make_measurement(t, az, el, att or self.att, **kw), vel=vel, att=att, g=g)
+        return cmd
+
+    def test_yaw_follows_the_azimuth_and_the_quad_leans_forward_to_go(self):
+        cmd = self.run_for(1.2, vel=(3.0, 2.0, 0.0))
         self.assertEqual(cmd.state, "pursuit")
         self.assertAlmostEqual(cmd.yaw, D(35), delta=D(0.5))
-        self.assertLess(cmd.pitch, 0)                                 # nose down
+        self.assertLess(cmd.pitch, 0)                                  # nose down
         self.assertGreater(cmd.v, 0)
 
     def test_speed_rises_at_the_acceleration_limit(self):
         speeds = []
         for k in range(100):
             t = k * 0.02
-            speeds.append(self.step(t, make_measurement(t, D(30), 0.0, self.att), speed=0.0).v)
-        # 2 s at 3 m/s^2 = 6 m/s (the first step has the default dt)
-        self.assertAlmostEqual(speeds[-1], 6.0, delta=0.3)
+            speeds.append(self.step(t, make_measurement(t, D(30), 0.0, self.att)).v)
+        self.assertAlmostEqual(speeds[-1], 6.0, delta=0.3)             # 2 s at 3 m/s^2
         self.assertLessEqual(max(b - a for a, b in zip(speeds, speeds[1:])), 3.0 * 0.02 + 1e-9)
 
-    def test_no_forward_speed_when_the_target_is_far_off_the_nose(self):
-        cmd = None
-        for k in range(200):
-            t = k * 0.02
-            cmd = self.step(t, make_measurement(t, D(30 + 80), D(0), self.att))
+    def test_no_speed_when_the_target_is_far_off_the_nose(self):
+        cmd = self.run_for(4.0, az=D(30 + 80))
         self.assertAlmostEqual(cmd.v, 0.0, places=6)
         self.assertGreater(cmd.yaw_err, D(70))
 
-    def test_climb_follows_the_elevation(self):
-        up = down = None
-        for k in range(50):
-            t = k * 0.02
-            up = self.step(t, make_measurement(t, D(30), D(15), self.att))
-        g = Guidance(self.cfg, CAM)
-        for k in range(50):
-            t = k * 0.02
-            down = g.update(t, make_measurement(t, D(30), D(-15), self.att), self.at, self.att, 0.0, 10.0)
+    def test_hover_thrust_and_a_level_quad_when_there_is_nothing_to_do(self):
+        cmd = None
+        for k in range(150):                                           # hovering, no box ever: nothing to do
+            cmd = self.step(k * 0.02, None)
+        self.assertAlmostEqual(cmd.thrust, self.cfg.hover_thrust, delta=0.003)
+        self.assertAlmostEqual(cmd.roll, 0.0, delta=D(1))
+        self.assertAlmostEqual(cmd.pitch, 0.0, delta=D(1))
+
+    def test_a_target_below_means_a_dive_and_above_a_climb(self):
+        level = (0.0, 8.0, 0.0)
+        down = self.run_for(1.5, az=D(90), el=D(-30), vel=level, att=(0.0, D(-25), D(90)))
+        g2 = Guidance(self.cfg, CAM)
+        up = self.run_for(1.5, az=D(90), el=D(30), vel=level, att=(0.0, D(-25), D(90)), g=g2)
+        self.assertGreater(down.climb * -1, 0)                         # desired vertical speed: down
+        self.assertLess(down.thrust, self.cfg.hover_thrust)            # less than hover: it falls onto the line of sight
         self.assertGreater(up.climb, 0)
-        self.assertLess(down.climb, 0)
+        self.assertGreater(up.thrust, self.cfg.hover_thrust)
+
+    def test_nothing_in_the_vertical_channel_is_capped_at_a_climb_rate(self):
+        """The first version asked for at most -2 m/s: 8 m/s at a target 60 deg below wants -14."""
+        cmd = self.run_for(1.5, az=D(90), el=D(-60), vel=(0.0, 8.0, 0.0), att=(0.0, D(-40), D(90)))
+        self.assertLess(cmd.climb, -5.0)
 
     def test_no_descent_below_the_minimum_altitude(self):
         cmd = None
-        for k in range(50):
+        for k in range(100):
             t = k * 0.02
-            cmd = self.step(t, make_measurement(t, D(30), D(-20), self.att), alt=0.5)
-        self.assertEqual(cmd.climb, 0.0)
+            cmd = self.step(t, make_measurement(t, D(30), D(-20), self.att), vel=(0.0, 5.0, 0.0), alt=0.5)
+        self.assertGreaterEqual(cmd.climb, 0.0)
+
+    def braking_case(self, box, steps=100):
+        """15 m/s towards a target 35 deg below, with a cruise speed of 4 m/s: a hard braking demand."""
+        g = Guidance(self.cfg, CAM)
+        att = (0.0, D(-35), D(90))
+        g.reset(vel=(0.0, 15.0, 0.0))
+        g.v_cruise = 4.0
+        cmd = None
+        for k in range(steps):
+            t = k * 0.02
+            cmd = g.update(t, make_measurement(t, D(90), D(-35), att, bw=box, bh=box), lambda tt: att, att,
+                           vel=(0.0, 15.0, 0.0), alt=60.0)
+        return cmd
+
+    def test_far_away_the_pitch_keeps_the_target_in_the_frame(self):
+        """Braking tilts the nose up, and a target well below the horizon then leaves the bottom of the
+        frame (the camera looks 30 deg above the nose): the pitch window forbids it while it is far."""
+        cmd = self.braking_case(box=30.0)                              # 5 % of the frame: far
+        half = math.atan((FH / 2) / CAM.focal(FW)) - self.cfg.view_margin
+        self.assertLessEqual(cmd.pitch, D(-35) - CAM.tilt + half + 1e-9)
+        self.assertLess(cmd.pitch, D(-25))                             # still well nose down
+
+    def test_when_braking_is_blocked_the_path_angle_still_follows_the_line_of_sight(self):
+        """Slowing the 3D speed along the line of sight also slowed the descent; with the nose held
+        down by the window the horizontal speed stays, so the dive must get steeper instead (the first
+        thrust version arrived 5 m high from 40 m up because of this)."""
+        cmd = self.braking_case(box=30.0, steps=400)                    # 15 m/s towards a target 35 deg below
+        self.assertAlmostEqual(-cmd.climb, 15.0 * math.tan(D(35)), delta=0.8)   # vd = vh * tan(35 deg), ~10.5 m/s
+
+    def test_a_target_that_vanishes_close_by_is_just_ahead_not_lost(self):
+        near = Guidance(self.cfg, CAM)
+        far = Guidance(self.cfg, CAM)
+        out = {}
+        for name, g, box in (("near", near, 120.0), ("far", far, 30.0)):
+            for k in range(30):
+                t = k * 0.02
+                g.update(t, make_measurement(t, D(35), 0.0, self.att, bw=box, bh=box), self.at, self.att,
+                         vel=(3.0, 2.0, 0.0), alt=10.0)
+            out[name] = g.update(1.5, None, self.at, self.att, vel=(3.0, 2.0, 0.0), alt=10.0)   # 0.9 s without a box
+        self.assertEqual(out["near"].state, "commit")                  # keeps flying along the last line of sight
+        self.assertAlmostEqual(out["near"].yaw, D(35), delta=D(0.5))
+        self.assertEqual(out["far"].state, "lost")                     # far away it may be a tracker failure
+
+    def test_a_close_box_reaching_the_frame_edge_commits(self):
+        g = Guidance(self.cfg, CAM)
+        cmd = None
+        for k in range(30):
+            t = k * 0.02
+            m = make_measurement(t, D(35), 0.0, self.att, bw=100.0, bh=100.0)
+            m.cy = 470.0                                               # at the bottom edge of a 480 px frame
+            cmd = g.update(t, m, self.at, self.att, vel=(3.0, 2.0, 0.0), alt=10.0)
+        self.assertEqual(cmd.state, "commit")
 
     def test_no_box_means_straight_on_not_levelling_out(self):
         last = None
         for k in range(60):
             t = k * 0.02
-            last = self.step(t, make_measurement(t, D(35), 0.0, self.att), speed=8.0)
-        self.assertEqual(self.step(1.2 + 0.2, None, speed=8.0).state, "pursuit")    # 0.2 s: still fresh
-        cmd = self.step(1.2 + 0.5, None, speed=8.0)
+            last = self.step(t, make_measurement(t, D(35), 0.0, self.att), vel=(5.0, 3.0, 0.0))
+        self.assertEqual(self.step(1.2 + 0.2, None, vel=(5.0, 3.0, 0.0)).state, "pursuit")   # 0.2 s: still fresh
+        cmd = self.step(1.2 + 0.5, None, vel=(5.0, 3.0, 0.0))
         self.assertEqual(cmd.state, "lost")
         self.assertAlmostEqual(cmd.yaw, last.yaw, places=9)           # the last heading, held
-        self.assertEqual((cmd.roll, cmd.climb), (0.0, 0.0))           # wings level, altitude held
-        self.assertLess(cmd.pitch, -D(5))                             # still nose down: no braking, no climb
-        self.assertAlmostEqual(cmd.v, last.v, delta=0.05)             # the speed of the last pursuit
-        later = self.step(1.2 + 3.0, None, speed=8.0)
-        self.assertAlmostEqual(later.v, last.v, delta=0.05)           # and it stays that way
+        self.assertAlmostEqual(cmd.climb, 0.0, places=6)              # level: no climb, no dive
+        self.assertLess(cmd.pitch, -D(2))                             # still leaning forward: it keeps going
+        later = self.step(1.2 + 3.0, None, vel=(5.0, 3.0, 0.0))
+        self.assertEqual(later.state, "lost")
+        self.assertAlmostEqual(later.v, cmd.v, delta=0.05)            # the same speed, for as long as it lasts
 
     def test_pursuit_resumes_by_itself_when_a_box_is_back(self):
         for k in range(60):
             t = k * 0.02
-            self.step(t, make_measurement(t, D(35), 0.0, self.att), speed=8.0)
-        self.assertEqual(self.step(3.0, None, speed=8.0).state, "lost")
-        cmd = self.step(3.02, make_measurement(3.02, D(40), 0.0, self.att), speed=8.0)
+            self.step(t, make_measurement(t, D(35), 0.0, self.att), vel=(5.0, 3.0, 0.0))
+        self.assertEqual(self.step(3.0, None, vel=(5.0, 3.0, 0.0)).state, "lost")
+        cmd = self.step(3.02, make_measurement(3.02, D(40), 0.0, self.att), vel=(5.0, 3.0, 0.0))
         self.assertEqual(cmd.state, "pursuit")
         self.assertGreater(cmd.yaw, D(35))                            # and it steers at the new box
 
     def test_a_box_that_jumps_moves_the_line_of_sight_at_a_bounded_rate(self):
         for k in range(30):
             t = k * 0.02
-            self.step(t, make_measurement(t, D(30), 0.0, self.att), speed=8.0)
-        cmd = self.step(0.6, make_measurement(0.6, D(110), 0.0, self.att), speed=8.0)
+            self.step(t, make_measurement(t, D(30), 0.0, self.att))
+        cmd = self.step(0.6, make_measurement(0.6, D(110), 0.0, self.att))
         self.assertLess(wrap_pi(cmd.az - D(30)), D(20))               # not a whip to 110 deg in one frame
-        for k in range(30):
+        for k in range(70):                                           # a glitch is believed after 10 frames, then it is a move
             t = 0.62 + k * 0.02
-            cmd = self.step(t, make_measurement(t, D(110), 0.0, self.att), speed=8.0)
-        self.assertAlmostEqual(cmd.az, D(110), delta=D(2))            # but it gets there within a second
+            cmd = self.step(t, make_measurement(t, D(110), 0.0, self.att))
+        self.assertAlmostEqual(cmd.az, D(110), delta=D(2))            # but it gets there within 1.5 s
+
+    def test_a_single_glitch_box_is_left_out(self):
+        """The real tracker once threw a box 15 deg off the ring 8 m before it, and the commit froze it."""
+        for k in range(30):
+            t = k * 0.02
+            self.step(t, make_measurement(t, D(30), 0.0, self.att))
+        glitch = self.step(0.6, make_measurement(0.6, D(45), 0.0, self.att))
+        self.assertAlmostEqual(glitch.az, D(30), delta=D(1.0))        # not followed
+        back = self.step(0.62, make_measurement(0.62, D(30), 0.0, self.att))
+        self.assertAlmostEqual(back.az, D(30), delta=D(1.0))
+
+    def test_boxes_that_stay_elsewhere_are_followed_in_the_end(self):
+        for k in range(30):
+            t = k * 0.02
+            self.step(t, make_measurement(t, D(30), 0.0, self.att))
+        cmd = None
+        for k in range(60):                                           # 1.2 s at the new place: it was the target
+            t = 0.6 + k * 0.02
+            cmd = self.step(t, make_measurement(t, D(45), 0.0, self.att))
+        self.assertAlmostEqual(cmd.az, D(45), delta=D(2.0))
 
     def test_unhealthy_measurements_are_ignored(self):
         self.step(0.0, make_measurement(0.0, D(30), 0.0, self.att))
@@ -216,7 +296,7 @@ class Pursuit(unittest.TestCase):
         frame_att = (0.0, 0.0, D(30))
         meas = make_measurement(1.0, D(60), D(0), frame_att)
         g = Guidance(self.cfg, CAM)
-        cmd = g.update(1.02, meas, lambda t: frame_att, (0.0, 0.0, D(50)), 0.0, 10.0)
+        cmd = g.update(1.02, meas, lambda t: frame_att, (0.0, 0.0, D(50)), vel=(0.0, 0.0, 0.0), alt=10.0)
         self.assertAlmostEqual(cmd.az, D(60), delta=D(0.01))
         self.assertAlmostEqual(cmd.yaw_err, D(10), delta=D(0.01))
 
@@ -224,27 +304,28 @@ class Pursuit(unittest.TestCase):
         cfg = Config(cam_latency=0.0, target_width=8.0)
         g = Guidance(cfg, CAM)
         f = CAM.focal(FW)
-        g.update(0.0, make_measurement(0.0, D(30), 0.0, self.att, bw=40, bh=40), self.at, self.att, 0.0, 10.0)
+        g.update(0.0, make_measurement(0.0, D(30), 0.0, self.att, bw=40, bh=40), self.at, self.att, vel=(0, 0, 0), alt=10.0)
         self.assertAlmostEqual(g.range_estimate(), f * 8.0 / 40, places=6)
 
-    def test_commit_freezes_the_heading_then_reports_done(self):
+    def test_commit_freezes_the_line_of_sight_then_reports_done(self):
         cfg = Config(cam_latency=0.0, target_width=8.0, commit_time=1.0)
         g = Guidance(cfg, CAM)
         f = CAM.focal(FW)
         states, yaws = [], []
-        for k in range(300):
+        for k in range(600):
             t = k * 0.02
             rng = max(1.0, 30.0 - 5.0 * t)                           # closing at 5 m/s: 6 m at t = 4.8 s
             w = f * 8.0 / rng
             # the target keeps drifting to the right while committed: the command must not follow
             az = D(30) if rng > cfg.commit_range else D(30) + D(2) * (t - 4.8)
-            cmd = g.update(t, make_measurement(t, az, 0.0, self.att, bw=w, bh=w), self.at, self.att, 5.0, 10.0)
+            cmd = g.update(t, make_measurement(t, az, 0.0, self.att, bw=w, bh=w), self.at, self.att,
+                           vel=(4.0, 2.5, 0.0), alt=10.0)
             states.append(cmd.state)
             if cmd.state == "commit":
                 yaws.append(cmd.yaw)
         self.assertIn("commit", states)
         self.assertEqual(states[-1], "done")
-        self.assertEqual(states.index("commit") < states.index("done"), True)
+        self.assertTrue(states.index("commit") < states.index("done"))
         self.assertLess(max(yaws) - min(yaws), 1e-9)
 
     def test_known_range_slows_the_approach_down(self):
@@ -253,77 +334,193 @@ class Pursuit(unittest.TestCase):
         f = CAM.focal(FW)
         for k in range(300):
             t = k * 0.02
-            w = f * 8.0 / 14.0                                        # 14 m away, not yet committed
-            cmd = g.update(t, make_measurement(t, D(30), 0.0, self.att, bw=w, bh=w), self.at, self.att, 4.0, 10.0)
+            w = f * 8.0 / 18.0                                        # 18 m away, not yet committed (that is at 14 m)
+            cmd = g.update(t, make_measurement(t, D(30), 0.0, self.att, bw=w, bh=w), self.at, self.att,
+                           vel=(3.5, 2.0, 0.0), alt=10.0)
         self.assertEqual(cmd.state, "pursuit")
         self.assertAlmostEqual(cmd.v, cfg.v_through, places=6)
 
-    def test_speed_feedback_adds_pitch_when_slower_than_commanded(self):
-        slow = fast = None
-        g1, g2 = Guidance(self.cfg, CAM), Guidance(self.cfg, CAM)
-        for k in range(150):
-            t = k * 0.02
-            m = make_measurement(t, D(30), 0.0, self.att)
-            slow = g1.update(t, m, self.at, self.att, 2.0, 10.0)
-            fast = g2.update(t, m, self.at, self.att, 8.0, 10.0)
-        self.assertLess(slow.pitch, fast.pitch)                       # more nose down when slow
-        self.assertGreaterEqual(slow.pitch, -self.cfg.pitch_max)
-
     def test_reset_starts_from_the_current_speed(self):
         g = Guidance(self.cfg, CAM)
-        g.reset(speed=12.0)
+        g.reset(vel=(0.0, 12.0, 0.0))
         self.assertEqual(g.v, 12.0)                                    # not cut down to v_max
         self.assertEqual(g.v_cruise, 12.0)
-        g.reset(speed=3.0)
+        g.reset(vel=(0.0, 0.0, 3.0))
         self.assertEqual((g.v, g.v_cruise), (3.0, self.cfg.v_max))     # slow entry: the normal cruise
-        g.reset(speed=30.0)
+        g.reset(vel=(30.0, 0.0, 0.0))
         self.assertEqual((g.v, g.v_cruise), (self.cfg.v_cap, self.cfg.v_cap))
 
     def test_entry_speed_is_kept_as_the_cruise_speed(self):
         g = Guidance(self.cfg, CAM)
-        g.reset(speed=16.0, roll=0.0, pitch=-0.7, climb=0.0)
-        for k in range(200):
-            t = k * 0.02
-            cmd = g.update(t, make_measurement(t, D(30), 0.0, self.att), self.at, self.att, 16.0, 10.0)
+        g.reset(vel=(0.0, 16.0, 0.0), roll=0.0, pitch=-0.7)
+        cmd = self.run_for(4.0, az=D(90), vel=(0.0, 16.0, 0.0), att=(0.0, -0.7, D(90)), g=g)
         self.assertAlmostEqual(cmd.v, 16.0, places=6)                  # not slowed to 8 m/s
 
     def test_the_first_command_is_the_attitude_the_pilot_had(self):
         """The complaint: entering GUIDED_NOGPS the quad levelled itself and the target left the view."""
         g = Guidance(self.cfg, CAM)
-        entry = (0.12, -0.65, -1.5)                                    # roll, pitch (nose down), climb rate
-        g.reset(speed=16.0, roll=entry[0], pitch=entry[1], climb=entry[2])
-        first = g.update(0.0, make_measurement(0.0, D(30), 0.0, self.att), self.at, self.att, 16.0, 10.0)
-        self.assertAlmostEqual(first.roll, entry[0], places=9)
-        self.assertAlmostEqual(first.pitch, entry[1], places=9)
-        self.assertAlmostEqual(first.climb, entry[2], places=9)
-        # ... and it fades into the guidance's own commands, without a step anywhere on the way
-        prev, cmd = first, None
+        entry_att, vel = (0.12, -0.65), (0.0, 15.0, 3.0)
+        g.reset(vel=vel, roll=entry_att[0], pitch=entry_att[1])
+        att = (entry_att[0], entry_att[1], D(90))
+        first = g.update(0.0, make_measurement(0.0, D(90), 0.0, att), lambda t: att, att, vel=vel, alt=30.0)
+        self.assertAlmostEqual(first.roll, entry_att[0], places=9)
+        self.assertAlmostEqual(first.pitch, entry_att[1], places=9)
+        prev = first                                                   # ... and no step anywhere on the way on
         for k in range(1, 300):
             t = k * 0.02
-            cmd = g.update(t, make_measurement(t, D(30), 0.0, self.att), self.at, self.att, 16.0, 10.0)
-            self.assertLess(abs(cmd.pitch - prev.pitch), D(1.5))
-            self.assertLess(abs(cmd.roll - prev.roll), D(1.5))
+            cmd = g.update(t, make_measurement(t, D(90), 0.0, att), lambda tt: att, att, vel=vel, alt=30.0)
+            self.assertLess(abs(cmd.pitch - prev.pitch), D(2.0))
+            self.assertLess(abs(cmd.roll - prev.roll), D(2.0))
             prev = cmd
-        self.assertAlmostEqual(cmd.roll, 0.0, delta=0.01)              # 6 s later: the guidance's own
-        self.assertAlmostEqual(cmd.climb, 0.0, delta=0.05)
 
     def test_a_pitch_beyond_the_limit_is_still_reproduced_at_entry(self):
         g = Guidance(self.cfg, CAM)
-        g.reset(speed=16.0, roll=0.0, pitch=-D(58), climb=0.0)         # more than pitch_max (50 deg)
-        first = g.update(0.0, make_measurement(0.0, D(30), 0.0, self.att), self.at, self.att, 16.0, 10.0)
+        g.reset(vel=(0.0, 16.0, 0.0), roll=0.0, pitch=-D(58))          # more than tilt_max (55 deg)
+        att = (0.0, -D(58), D(90))
+        first = g.update(0.0, make_measurement(0.0, D(90), D(-20), att), lambda t: att, att, vel=(0.0, 16.0, 0.0), alt=30.0)
         self.assertAlmostEqual(first.pitch, -D(58), places=9)
-
-    def test_the_pitch_model_matches_the_simulated_quad(self):
-        c = self.cfg
-        self.assertAlmostEqual(math.degrees(math.atan(c.drag_c * 10 ** 2)), 19.0, delta=1.5)    # ~19 deg at 10 m/s
-        self.assertAlmostEqual(math.degrees(math.atan(c.drag_c * 8.3 ** 2)), 14.6, delta=1.5)   # 14.6 deg at 8.3 m/s
 
     def test_a_fast_entry_starts_slowing_down_earlier(self):
         g = Guidance(self.cfg, CAM)
         slow = g._slow_range()
-        g.reset(speed=17.0)
+        g.reset(vel=(0.0, 17.0, 0.0))
         self.assertGreater(g._slow_range(), 40.0)
         self.assertGreater(g._slow_range(), slow)
+
+    def test_the_commands_stay_inside_the_limits(self):
+        for el in (-70, -40, 0, 40, 70):
+            for v in (0.0, 8.0, 20.0):
+                g = Guidance(self.cfg, CAM)
+                att = (0.0, D(-20), D(90))
+                cmd = self.run_for(2.0, az=D(90), el=D(el), vel=(0.0, v, 0.0), att=att, g=g)
+                self.assertLessEqual(abs(cmd.roll), self.cfg.tilt_max + 1e-9)
+                self.assertLessEqual(abs(cmd.pitch), self.cfg.tilt_max + 1e-9)
+                self.assertTrue(0.0 < cmd.thrust <= 1.0, cmd)
+
+
+# ----------------------------------------------------------------------------------------------
+# Closed loop on a point-mass quad: gravity, quadratic drag, lags in attitude and thrust, a delayed
+# velocity measurement, a 30 Hz tracker. It is not the Gazebo quad, and that is the point: the same
+# law must work with a model that is wrong by a good margin (hover thrust, drag, delay).
+# ----------------------------------------------------------------------------------------------
+class PointMassQuad:
+    g = 9.81
+
+    def __init__(self, pos, vel, att, hover=0.125, k_drag=0.040, tau_att=0.08, tau_thr=0.05):
+        self.p, self.v, self.att = list(pos), list(vel), list(att)
+        self.hover, self.k_drag, self.tau_att, self.tau_thr = hover, k_drag, tau_att, tau_thr
+        self.thr = hover
+        self.cmd = (att[0], att[1], att[2], hover)
+
+    def step(self, dt):
+        r, p, y, thr_c = self.cmd
+        ka = 1 - math.exp(-dt / self.tau_att)
+        self.att[0] += (r - self.att[0]) * ka
+        self.att[1] += (p - self.att[1]) * ka
+        self.att[2] += wrap_pi(y - self.att[2]) * ka
+        self.thr += (thr_c - self.thr) * (1 - math.exp(-dt / self.tau_thr))
+        a_t = self.g * (self.thr / self.hover) / max(0.1, math.cos(r) * math.cos(p))   # ArduPilot's angle boost
+        R = dcm(*self.att)
+        sp = speed_of(self.v)
+        a = [-a_t * R[0][2] - self.k_drag * sp * self.v[0],
+             -a_t * R[1][2] - self.k_drag * sp * self.v[1],
+             -a_t * R[2][2] + self.g - self.k_drag * sp * self.v[2]]
+        for i in range(3):
+            self.v[i] += a[i] * dt
+            self.p[i] += self.v[i] * dt
+
+
+def fly_through(pos, vel, att, target=(0.0, 100.0, -4.7), width=7.78, hover=0.125, k_drag=0.040, vel_delay=0.10,
+                t_max=40.0):
+    """Fly at the target until the guidance is done, return (lateral, vertical) miss in the target's
+    plane (across the east axis) or None if the quad never got there."""
+    cfg = Config(target_width=width, cam_latency=0.0)
+    quad = PointMassQuad(pos, vel, att, hover=hover, k_drag=k_drag)
+    g = Guidance(cfg, CAM)
+    hist, vhist = [], []
+    dt, t, next_ctl, next_trk = 0.005, 0.0, 0.0, 0.0
+    att_at = lambda tt: next(((a[1], a[2], a[3]) for a in reversed(hist[-400:]) if a[0] <= tt), (0.0, 0.0, 0.0))
+    first, meas, miss, prev = True, None, None, list(quad.p)
+    while t < t_max:
+        hist.append((t, quad.att[0], quad.att[1], quad.att[2]))
+        vhist.append((t, tuple(quad.v)))
+        if t >= next_trk:
+            next_trk += 1 / 30.0
+            dn, de, dd = target[0] - quad.p[0], target[1] - quad.p[1], target[2] - quad.p[2]
+            dist = math.sqrt(dn * dn + de * de + dd * dd)
+            px = los_to_pixel(math.atan2(de, dn), math.atan2(-dd, math.hypot(dn, de)), FW, FH, tuple(quad.att), CAM)
+            if px is not None and 0 <= px[0] < FW and 0 <= px[1] < FH:
+                size = CAM.focal(FW) * width / dist
+                meas = Measurement(t, px[0], px[1], size, size, FW, FH, True)
+            else:
+                meas = None                                           # out of the frame: no box
+        if t >= next_ctl:
+            next_ctl += 0.02
+            vm = next((v for tt, v in reversed(vhist[-100:]) if tt <= t - vel_delay), tuple(quad.v))
+            if first:
+                g.reset(vel=vm, roll=quad.att[0], pitch=quad.att[1])
+                first = False
+            c = g.update(t, meas, att_at, tuple(quad.att), vel=vm, alt=-quad.p[2])
+            quad.cmd = (c.roll, c.pitch, c.yaw, c.thrust)
+            if c.state == "done":
+                break
+        quad.step(dt)
+        t += dt
+        if miss is None and prev[1] < target[1] <= quad.p[1]:
+            k = (target[1] - prev[1]) / (quad.p[1] - prev[1])
+            miss = (prev[0] + k * (quad.p[0] - prev[0]) - target[0], -(prev[2] + k * (quad.p[2] - prev[2]) - target[2]))
+        prev = list(quad.p)
+        if quad.p[2] > -0.05:
+            break                                                     # the ground
+    return miss
+
+
+def level_pitch(v, k=0.040):
+    return -math.atan(k * v * v / 9.81)
+
+
+class ClosedLoop(unittest.TestCase):
+    """The ring is 6.7 m across: about 3.1 m of radius is usable for a quad."""
+    EAST = D(90)
+
+    def check(self, miss, limit=2.0):
+        self.assertIsNotNone(miss, "never reached the target's plane")
+        self.assertLess(math.hypot(*miss), limit, miss)
+
+    def test_from_40_m_up_the_quad_dives_onto_the_ring(self):
+        """The first version crossed the ring 29.6 m too high from here (Gazebo, same geometry)."""
+        self.check(fly_through((0, 0, -40), (0, 11, 0), (0, level_pitch(11), self.EAST), t_max=40))
+
+    def test_from_25_m_up(self):
+        self.check(fly_through((0, 0, -25), (0, 11, 0), (0, level_pitch(11), self.EAST)))
+
+    def test_level_with_the_ring(self):
+        self.check(fly_through((0, 0, -6), (0, 11, 0), (0, level_pitch(11), self.EAST)), limit=1.0)
+
+    def test_a_sideways_drift_is_cancelled(self):
+        """Heading east, but moving 8 m/s north as well: the old law had no lateral channel at all."""
+        self.check(fly_through((0, 0, -15), (8, 8, 0), (0, level_pitch(11), self.EAST)), limit=1.0)
+
+    def test_entering_a_steep_dive(self):
+        self.check(fly_through((0, 0, -40), (0, 11, 11), (0, D(-45), self.EAST)))
+
+    def test_from_a_hover(self):
+        self.check(fly_through((0, 0, -30), (0, 0, 0), (0, 0, self.EAST)))
+
+    def test_a_target_above(self):
+        self.check(fly_through((0, 0, -2), (0, 11, 0), (0, level_pitch(11), self.EAST), target=(0, 100, -30)), limit=1.0)
+
+    def test_30_m_off_the_line(self):
+        self.check(fly_through((30, 0, -10), (0, 11, 0), (0, level_pitch(11), self.EAST)), limit=1.0)
+
+    def test_entering_fast(self):
+        self.check(fly_through((0, 0, -20), (0, 18, 0), (0, level_pitch(18), self.EAST)), limit=1.0)
+
+    def test_with_a_model_that_is_wrong(self):
+        """Hover thrust 12 % off, drag 30 % off, velocity 0.25 s late."""
+        for hover, k, delay in ((0.140, 0.052, 0.25), (0.110, 0.028, 0.10), (0.125, 0.040, 0.25)):
+            self.check(fly_through((0, 0, -40), (0, 11, 0), (0, level_pitch(11, k), self.EAST), hover=hover,
+                                   k_drag=k, vel_delay=delay), limit=3.0)
 
 
 class StickHandover(unittest.TestCase):
@@ -365,7 +562,9 @@ class Refusals(unittest.TestCase):
 
     def setUp(self):
         self.meas = None
-        tel = SimpleNamespace(last_hb=100.0, attitude_now=lambda: (0.0, 0.0, 0.0), rx_loss=lambda: False)
+        self.param_sets = []
+        tel = SimpleNamespace(last_hb=100.0, attitude_now=lambda: (0.0, 0.0, 0.0), rx_loss=lambda: False,
+                              params={"GUID_OPTIONS": 8}, request_param=lambda n, v: self.param_sets.append((n, v)))
         src = SimpleNamespace(active=lambda: True, measurement=lambda: self.meas)
         self.af = AutoFlight(tel, src)
         self.af.t_sb = 100.0
@@ -391,6 +590,22 @@ class Refusals(unittest.TestCase):
         self.meas = Measurement(100.0, 3, 3, 16, 16, 640, 480, healthy=False)
         self.assertEqual(self.refusal(100.3), "WAIT")
         self.assertEqual(self.refusal(900.0), "WAIT")
+
+    def test_thrust_as_thrust_is_switched_on_when_the_vehicle_lacks_it(self):
+        """Without GUID_OPTIONS bit 3 the thrust field is a climb rate: 0.125 would mean "descend"."""
+        self.meas = self.good()
+        self.af.tel.params["GUID_OPTIONS"] = 0
+        self.assertEqual(self.refusal(100.5), "WAIT")                  # waits for the vehicle to confirm
+        self.assertEqual(self.param_sets, [("GUID_OPTIONS", 8)])
+        self.af.tel.params["GUID_OPTIONS"] = 4 | 8                     # (other bits are kept)
+        self.assertIsNone(self.refusal(100.6))
+        self.af.tel.params["GUID_OPTIONS"] = 4
+        self.refusal(110.0)
+        self.assertEqual(self.param_sets[-1], ("GUID_OPTIONS", 12))
+        del self.af.tel.params["GUID_OPTIONS"]
+        self.param_sets.clear()
+        self.assertEqual(self.refusal(120.0), "WAIT")                  # not read yet: no guessing
+        self.assertEqual(self.param_sets, [])
 
     def test_what_cannot_be_flown(self):
         self.meas = self.good()

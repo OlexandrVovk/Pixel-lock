@@ -61,6 +61,7 @@ QUAD_HALF = 0.2                                   # frame + props, m
 FW, FH = 640, 480
 CAM = Camera()
 SB_OFF, SB_TRACK = 1000, 2000
+HOVER = 0.125                                     # MOT_THST_HOVER (config/fpv_quad.parm): the thrust that hovers
 
 
 def log(msg):
@@ -142,10 +143,16 @@ class Pilot:
             0, self.sys, self.comp, self.mav.MAV_FRAME_LOCAL_NED, 0b0000101111111000,
             n, e, -alt, 0, 0, 0, 0, 0, 0, yaw, 0)
 
-    def attitude_target(self, roll, pitch, yaw, thrust=0.5):
+    def hold_thrust(self):
+        """Thrust that holds altitude in GUIDED_NOGPS (GUID_OPTIONS bit 3: thrust, not a climb rate):
+        the hover thrust, corrected by the vertical speed."""
+        vd = self.pos[6] if self.pos else 0.0
+        return max(0.5 * HOVER, min(2.5 * HOVER, HOVER * (1.0 + 0.25 * vd)))
+
+    def attitude_target(self, roll, pitch, yaw, thrust=None):
         from guidance import euler_to_quat
         self.m.mav.set_attitude_target_send(0, self.sys, self.comp, 0b00000111, list(euler_to_quat(roll, pitch, yaw)),
-                                            0, 0, 0, thrust)
+                                            0, 0, 0, self.hold_thrust() if thrust is None else thrust)
 
     def ring_los(self):
         """Azimuth, elevation and distance of the ring's centre from the quad now (NED)."""
@@ -205,6 +212,13 @@ def entry_attitude(p, csv, t_sb):
     pitch0, roll0, speed0 = before[-1][2], before[-1][1], before[-1][4]
     out = {"engage_pitch_deg": round(math.degrees(pitch0), 1), "engage_speed_mps": round(speed0, 1),
            "engage_t_after_sb_s": round(t0 - t_sb, 2)}
+    try:                                              # the sideways part of the velocity at the first command
+        import csv as _csv
+        r0 = next(_csv.DictReader(open(csv)))
+        yaw, vn, ve = math.radians(float(r0["yaw_deg"])), float(r0["vn"]), float(r0["ve"])
+        out["engage_sideslip_mps"] = round(-vn * math.sin(yaw) + ve * math.cos(yaw), 1)
+    except (StopIteration, KeyError, ValueError):
+        pass
     for w in (0.5, 1.0, 3.0):
         seg = [a for a in log_ if t0 <= a[0] <= t0 + w]
         if seg:
@@ -303,6 +317,15 @@ def main():
     ap.add_argument("--release", action="store_true")
     ap.add_argument("--repeat", action="store_true")
     ap.add_argument("--blind", type=float, default=0.0)
+    ap.add_argument("--roll-stick", type=int, default=1500, metavar="US",
+                    help="with --entry althold: hold the roll stick at this PWM during the dive, so the "
+                         "quad is sliding sideways when SB is flipped (e.g. 1600)")
+    ap.add_argument("--aim-px", type=float, default=5.0, metavar="PX",
+                    help="how far from the crosshair the ring may be when the pilot flips SB")
+    ap.add_argument("--trigger-speed", type=float, default=11.0, metavar="MPS",
+                    help="the pilot flips SB once aimed and faster than this")
+    ap.add_argument("--param", action="append", default=[], metavar="NAME=VALUE",
+                    help="set an ArduPilot parameter after arming (e.g. WP_SPD_DN=12), repeatable")
     ap.add_argument("--event", choices=("none", "sb_off", "sticks", "lost", "mode", "ground"), default="none")
     ap.add_argument("--name", default="run")
     ap.add_argument("--timeout", type=float, default=60.0, help="seconds from SB to give up")
@@ -335,6 +358,11 @@ def main():
         sys.exit(2)
     p.rc["thr"] = 1500
     log("armed, mode %s" % p.mode())
+    for kv in args.param:
+        name, value = kv.split("=")
+        p.m.mav.param_set_send(p.sys, p.comp, name.encode(), float(value), p.mav.MAV_PARAM_TYPE_REAL32)
+        p.pump(0.5)
+        log("param %s = %s" % (name, value))
     if args.event == "ground":
         return ground_test(p)
     p.m.mav.command_long_send(p.sys, p.comp, p.mav.MAV_CMD_NAV_TAKEOFF, 0, 0, 0, 0, 0, 0, 0, args.start_alt)
@@ -380,6 +408,8 @@ def main():
 
     # The dive. Pilot: nose pitched so the crosshair (30 deg above the nose) is on the ring.
     manual = args.entry == "althold"
+    if manual:
+        p.rc["roll"] = args.roll_stick
     p.set_mode(2 if manual else 20)                       # ALT_HOLD (sticks hold the dive) / GUIDED_NOGPS
     p.pump(0.5)
     log("mode %s: diving at the ring" % p.mode())
@@ -390,12 +420,12 @@ def main():
 
     def pilot(az, el):
         nonlocal stick
-        want = max(D(-42), min(D(-5), el - CAM.tilt))
+        want = max(D(-60), min(D(-5), el - CAM.tilt))
         if manual:                                        # pitch stick: ~500 us = ATC_ANGLE_MAX (60 deg)
             stick = max(1000.0, min(1500.0, 1500 + want / D(60) * 500 + 4.0 * (want - p.att[2]) / D(1)))
             p.rc["pitch"] = int(stick)
         else:
-            p.attitude_target(0.0, want, az, 0.5)
+            p.attitude_target(0.0, want, az)
 
     while time.time() - t_dive < 40:
         az, el, dist = p.ring_los()
@@ -403,8 +433,12 @@ def main():
         if not triggered:
             pilot(az, el)
             px = los_to_pixel(az, el, FW, FH, (p.att[1], p.att[2], p.att[3]), CAM)
-            aimed = px is not None and abs(px[0] - FW / 2) < 5 and abs(px[1] - FH / 2) < 5
-            if speed > 11 and aimed and dist < 90:
+            aimed = px is not None and abs(px[0] - FW / 2) < args.aim_px and abs(px[1] - FH / 2) < args.aim_px
+            if int(time.time() - t_dive) != getattr(pilot, "last_dbg", -1):
+                pilot.last_dbg = int(time.time() - t_dive)
+                log("dive: %.0f m out, alt %.1f, %.1f m/s, pitch %.0f deg, ring at pixel %s" % (
+                    dist, p.alt(), speed, math.degrees(p.att[2]), "(%.0f, %.0f)" % px if px else None))
+            if speed > args.trigger_speed and aimed and dist < 90:
                 log("aimed at %.0f m, %.1f m/s, pitch %.1f deg, ring box %.0f px: SB -> TRACK" % (
                     dist, speed, math.degrees(p.att[2]), CAM.focal(FW) * RING_OUTER_D / dist))
                 p.rc["sb"], triggered, t_sb = SB_TRACK, True, time.time()

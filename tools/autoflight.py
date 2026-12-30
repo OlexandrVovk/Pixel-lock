@@ -13,8 +13,10 @@ no "no target" refusal; it waits for the capture and flies at whatever box there
      command arrives. That command is the attitude the pilot had (guidance.py fades from it to its
      own). The vehicle's heartbeat (1 Hz) only confirms the mode afterwards;
   3. at 50 Hz, tools/guidance.py turns the tracker's box into SET_ATTITUDE_TARGET (quaternion with
-     the heading to the target, nose-down pitch for the speed, "thrust" = climb rate) which the
-     telemetry thread sends (it owns the MAVLink link). With no box (the target left the view, a
+     the thrust vector that steers the quad's velocity onto the line of sight: roll, pitch and
+     yaw, and the thrust itself) which the telemetry thread sends (it owns the MAVLink link). That
+     needs GUID_OPTIONS bit 3 on the vehicle (thrust as thrust, not as a climb rate); the layer sets
+     it when it is missing. With no box (the target left the view, a
      stalled tracker) the quad flies straight on, and pursuit resumes by itself when a box is back.
 
 Control goes back to the pilot, by putting the vehicle into the mode the flight-mode switch (SC)
@@ -28,9 +30,10 @@ import math
 import threading
 import time
 
-from guidance import Camera, Config, Guidance, Measurement, climb_to_thrust, euler_to_quat
+from guidance import Camera, Config, Guidance, Measurement, euler_to_quat
 
 GUIDED_NOGPS = 20
+GUID_THRUST_AS_THRUST = 8    # GUID_OPTIONS bit 3: SET_ATTITUDE_TARGET's thrust is thrust, not a climb rate
 STICK_MOVE_US = 150          # a stick moved this far from where it was at engagement = pilot takes over
 STICK_GRACE = 1.0            # s after engagement in which sticks may be released or adjusted freely
 GROUND_ALT = 0.5             # m: below this and slower than GROUND_SPEED the quad is on the ground
@@ -92,12 +95,13 @@ class AutoFlight(threading.Thread):
         self.t_mode_ask = 0.0
         self.baseline = None
         self.lost_since = None
+        self.t_opt_ask = 0.0
         self.msg, self.msg_until = None, 0.0
         self.last = None                       # last Command, for the OSD
         self.log = open(log_path, "w", buffering=1) if log_path else None
         if self.log:
             self.log.write("t,state,az_deg,el_deg,yaw_err_deg,v,range,cmd_pitch_deg,cmd_yaw_deg,climb,thrust,"
-                           "speed,alt,roll_deg,pitch_deg,yaw_deg,box_w,box_h,box_cx,box_cy\n")
+                           "speed,alt,roll_deg,pitch_deg,yaw_deg,box_w,box_h,box_cx,box_cy,cmd_roll_deg,vn,ve,vd\n")
 
     # -- for the OSD ------------------------------------------------------------------------------
     def snapshot(self):
@@ -166,12 +170,24 @@ class AutoFlight(threading.Thread):
             return "ON GROUND"
         if tel.rx_loss():
             return "RX LOSS"
+        opts = tel.params.get("GUID_OPTIONS")
+        if opts is None:
+            return "WAIT"                                     # not read from the vehicle yet
+        if not int(opts) & GUID_THRUST_AS_THRUST:
+            # Without bit 3 the thrust field would be read as a climb rate: a hover thrust of 0.125
+            # would mean "descend". Fix the vehicle's setting (config/fpv_quad.parm has it too).
+            if now - self.t_opt_ask > 2.0:
+                self.t_opt_ask = now
+                tel.request_param("GUID_OPTIONS", int(opts) | GUID_THRUST_AS_THRUST)
+                self._say("AUTO: GUID_OPTIONS set to %d" % (int(opts) | GUID_THRUST_AS_THRUST))
+            return "WAIT"
         m = self.source.measurement() if self.source.active() else None
         return None if m is not None and m.healthy else "WAIT"
 
     def _engage(self, now, d):
         att = self.tel.attitude_now()
-        self.guid.reset(speed=d.get("speed"), roll=att[0], pitch=att[1], climb=d.get("climb"))
+        self.cfg.hover_thrust = float(self.tel.params.get("MOT_THST_HOVER", self.cfg.hover_thrust))
+        self.guid.reset(vel=self.tel.velocity_now(), roll=att[0], pitch=att[1])
         self.baseline = self._sticks()
         self.engaged, self.confirmed, self.t_engage, self.lost_since = True, False, now, None
         self.t_mode_ask = now
@@ -201,7 +217,8 @@ class AutoFlight(threading.Thread):
         if att_now is None:
             return self._end("NO LINK", restore=True)
         meas = self.source.measurement()
-        cmd = self.guid.update(now, meas, tel.att_at, att_now, d.get("speed"), d.get("alt"))
+        vel = tel.velocity_now()
+        cmd = self.guid.update(now, meas, tel.att_at, att_now, vel=vel, alt=d.get("alt"), speed=d.get("speed"))
         self.last = cmd
         if cmd.state == "lost":                               # no box: straight on, and pursuit resumes by itself
             self.lost_since = self.lost_since or now
@@ -211,18 +228,18 @@ class AutoFlight(threading.Thread):
             self.lost_since = None
         if cmd.state == "done":
             return self._end("DONE", restore=True)
-        up = tel.params.get("WP_SPD_UP", 2.5)
-        down = tel.params.get("WP_SPD_DN", 1.5)
-        thrust = climb_to_thrust(cmd.climb, up, down)
+        thrust = cmd.thrust
         tel.send_attitude_target(euler_to_quat(cmd.roll, cmd.pitch, cmd.yaw), thrust)   # ignored until the mode switch
         if self.log:
             r, p, y = att_now
-            self.log.write("%.3f,%s,%.2f,%.2f,%.2f,%.2f,%s,%.2f,%.2f,%.2f,%.3f,%s,%s,%.1f,%.1f,%.1f,%s,%s,%s,%s\n" % (
+            vel_s = tuple("%.2f" % c for c in vel) if vel else ("", "", "")
+            self.log.write("%.3f,%s,%.2f,%.2f,%.2f,%.2f,%s,%.2f,%.2f,%.2f,%.3f,%s,%s,%.1f,%.1f,%.1f,%s,%s,%s,%s,%.2f,%s,%s,%s\n" % (
                 now, cmd.state, math.degrees(cmd.az or 0), math.degrees(cmd.el or 0), math.degrees(cmd.yaw_err),
                 cmd.v, "" if cmd.range is None else "%.1f" % cmd.range, math.degrees(cmd.pitch),
                 math.degrees(cmd.yaw) % 360, cmd.climb, thrust, d.get("speed", ""), d.get("alt", ""),
                 math.degrees(r), math.degrees(p), math.degrees(y) % 360,
-                *(("%.1f" % v for v in (meas.bw, meas.bh, meas.cx, meas.cy)) if meas else ("", "", "", ""))))
+                *(("%.1f" % v for v in (meas.bw, meas.bh, meas.cx, meas.cy)) if meas else ("", "", "", "")),
+                math.degrees(cmd.roll), *vel_s))
 
     def _end(self, reason, restore):
         """Stop sending. restore: put the vehicle in the mode SC selects, i.e. hand over to the pilot."""

@@ -85,9 +85,10 @@ class Telemetry(threading.Thread):
 
     RCMAP = ("RCMAP_ROLL", "RCMAP_PITCH", "RCMAP_THROTTLE", "RCMAP_YAW")
     FLTMODES = tuple("FLTMODE%d" % i for i in range(1, 7))
-    # Fetched once from the vehicle: stick channels, the AHRS source (how a reset works), the climb
-    # rate limits (what "thrust" means to SET_ATTITUDE_TARGET) and the mode switch's modes.
-    PARAMS = RCMAP + ("AHRS_EKF_TYPE", "WP_SPD_UP", "WP_SPD_DN", "FLTMODE_CH") + FLTMODES
+    # Fetched once from the vehicle: stick channels, the AHRS source (how a reset works), the hover
+    # thrust and GUID_OPTIONS (the autopilot flies SET_ATTITUDE_TARGET with real thrust, which needs
+    # bit 3) and the mode switch's modes.
+    PARAMS = RCMAP + ("AHRS_EKF_TYPE", "MOT_THST_HOVER", "GUID_OPTIONS", "FLTMODE_CH") + FLTMODES
 
     def __init__(self, url):
         super().__init__(daemon=True)
@@ -103,6 +104,8 @@ class Telemetry(threading.Thread):
         self.out_lock = threading.Lock()    # commands to the vehicle, sent by run(), the only
         self.out_att = None                 # user of the link: (quaternion, thrust)
         self.out_mode = None                # custom mode number
+        self.out_params = []                # (name, value) to set on the vehicle
+        self.vel = None                     # (receive time, vN, vE, vD) m/s, from GLOBAL_POSITION_INT
         self.rc = None         # raw RC input PWM, index 0 = channel 1
         # Stick -> channel mapping, ArduPilot defaults until the vehicle tells us (AETR).
         self.rcmap = {"RCMAP_ROLL": 1, "RCMAP_PITCH": 2, "RCMAP_THROTTLE": 3, "RCMAP_YAW": 4}
@@ -187,6 +190,7 @@ class Telemetry(threading.Thread):
                 self.rcmap_got.add(msg.param_id)
             elif t == "GLOBAL_POSITION_INT":
                 self.data["alt"] = msg.relative_alt / 1000.0
+                self.vel = (time.time(), msg.vx / 100.0, msg.vy / 100.0, msg.vz / 100.0)
             elif t == "SYS_STATUS":
                 self.prearm = prearm_ok(msg)
                 if self.prearm and self.reason_kind == "PreArm":
@@ -209,13 +213,28 @@ class Telemetry(threading.Thread):
         with self.out_lock:
             self.out_mode = int(custom_mode)
 
+    def request_param(self, name, value):
+        """Set a vehicle parameter and read it back (the reply updates self.params)."""
+        with self.out_lock:
+            self.out_params.append((name, float(value)))
+
+    def velocity_now(self):
+        """NED velocity (m/s) from the last GLOBAL_POSITION_INT, None if older than 0.5 s."""
+        if self.vel is None or time.time() - self.vel[0] > 0.5:
+            return None
+        return self.vel[1:]
+
     def _flush_commands(self):
         with self.out_lock:
             att, self.out_att = self.out_att, None
             mode, self.out_mode = self.out_mode, None
+            params, self.out_params = self.out_params, []
         if not self.vehicle:
             return
         mav = self.mavutil.mavlink
+        for name, value in params:
+            self.conn.mav.param_set_send(*self.vehicle, name.encode(), value, mav.MAV_PARAM_TYPE_REAL32)
+            self.conn.mav.param_request_read_send(*self.vehicle, name.encode(), -1)
         if mode is not None:
             self.conn.mav.command_long_send(*self.vehicle, mav.MAV_CMD_DO_SET_MODE, 0,
                                             mav.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, mode, 0, 0, 0, 0, 0)

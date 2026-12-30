@@ -15,7 +15,7 @@ MOT_SPIN_ARM     0.06
 MOT_SPIN_MIN     0.08
 MOT_SPIN_MAX     0.95
 MOT_THST_HOVER   0.125
-MOT_HOVER_LEARN  2
+MOT_HOVER_LEARN  0
 MOT_SPOOL_TIME   0.25
 
 # Gyro / rate filtering. SITL sensors are noise-free, so filters can sit high.
@@ -89,14 +89,16 @@ FS_THR_ENABLE    3
 FS_THR_VALUE     975
 
 # Autonomous pursuit (tools/autoflight.py flies GUIDED_NOGPS with SET_ATTITUDE_TARGET at 50 Hz).
+# GUID_OPTIONS bit 3 (8): the message's thrust field is *thrust*, not the default climb rate (0.5 =
+# hold altitude, up to WP_SPD_UP / WP_SPD_DN, 1 m/s^2 by WP_ACC_Z: too slow to follow a target 40 m
+# below at 15 m/s). The autopilot steers the velocity vector with the tilt and the speed with the
+# thrust, so ArduPilot's altitude loop is out of the picture; the autopilot layer sets this
+# parameter itself if it is missing. With real thrust the hover thrust above must stay put:
+# MOT_HOVER_LEARN 0 (the learned value would drift the thrust the autopilot asks for).
 # GUID_TIMEOUT: the default 3 s would keep an old attitude target for 3 s if the sender died; after
-# the timeout ArduPilot levels the quad and holds altitude. WP_SPD_UP / WP_SPD_DN (m/s): the
-# climb rate the target's "thrust" field maps to (0.5 = hold altitude, 1.0 = WP_SPD_UP, 0.0 =
-# WP_SPD_DN); the autopilot reads both from the vehicle. The defaults (2.5 / 1.5) are too slow for
-# following a target that is 10 m above or below.
+# the timeout ArduPilot levels the quad and holds altitude again (its climb-rate loop takes over).
+GUID_OPTIONS     8
 GUID_TIMEOUT     0.5
-WP_SPD_UP        5
-WP_SPD_DN        3
 
 # Logging: Copter default plus ATTITUDE_FAST (RATE/ATT at loop rate) for tuning analysis.
 LOG_BITMASK      180223

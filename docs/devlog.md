@@ -1407,3 +1407,110 @@ for five seconds, a jumping box is healthy, `WAIT` is the only answer while ther
 followed too: the pilot sees the box and takes over with a stick or SB. And flying straight on for
 five seconds with no box is a choice; `--auto-lost-timeout 0` removes the time limit, a smaller
 value shortens it.
+
+## Steering the velocity vector with real thrust (2026-12-29)
+
+### The complaint
+
+Testing the capture on the hangar, the user noticed that the quad almost never brings its velocity
+vector onto the target's centroid, most visibly when flying well above it: it would not descend.
+
+### Diagnosis, with numbers
+
+The first version steered the horizontal speed with the pitch and the vertical speed through
+ArduPilot's climb-rate loop (the thrust field read as a climb rate), capped three times over: the
+guidance at -2 m/s, `WP_SPD_DN` 3 m/s, and `WP_ACC_Z` 1 m/s^2 (default). At 18 m/s that allows a
+flight path angle of 6 deg; a target 30 deg below needs 10 m/s down.
+
+- In the user's own log (flights up to 31 m/s) with the target more than 8 deg below the line of
+  sight, the wanted vertical speed `v * tan(el)` had a median of -6.3 m/s (worst -36 m/s) and the
+  command -1.9 m/s; a third of the commands sat on the -2.0 limit.
+- Simulator, start 40 m above the ring, perfect tracker: 29.6 m too high at the ring. Lifting only the
+  guidance's limit: 27.2 m. Lifting the vehicle's limits too: 3.2 m. So all three bind.
+
+### The change: option 2, the proper one
+
+`tools/guidance.py` now steers the *velocity vector* and the vehicle gets real thrust
+(`GUID_OPTIONS` bit 3):
+
+- desired velocity: horizontal `v cos(el)` along the azimuth, vertical `horizontal speed * tan(el)`
+  (the path angle follows the line-of-sight angle whatever the speed);
+- a velocity controller (P + I + drag feed-forward; the vertical axis answers thrust at once and has
+  its own gains) -> desired acceleration -> thrust vector `T = a - g + drag` -> roll, pitch (from its
+  direction, in the yaw frame) and thrust (its vertical component, normalised to `MOT_THST_HOVER`:
+  ArduCopter multiplies the throttle by 1 / cos(tilt) itself, I read `get_throttle_boosted`);
+- lateral drift is now a real channel: roll cancels it (the old law had roll 0 and no velocity
+  feedback sideways);
+- `Telemetry` reads the velocity (GLOBAL_POSITION_INT), `MOT_THST_HOVER` and `GUID_OPTIONS`; the
+  autopilot layer sets `GUID_OPTIONS` itself when bit 3 is missing (without it a hover thrust of 0.125
+  would be read as a climb rate: descend). `config/fpv_quad.parm`: `GUID_OPTIONS 8`,
+  `MOT_HOVER_LEARN 0` (a learned hover would drift the thrust the autopilot asks for); `WP_SPD_UP/DN`
+  dropped.
+
+### Tuning offline first
+
+A point-mass quad (gravity, quadratic drag, lags in attitude and thrust, the angle boost, a velocity
+measurement 0.1-0.25 s late, a 30 Hz tracker through the real camera geometry) took the law from
+"works in a sketch" to nine scenarios inside 0.7 m before the simulator was touched, and now lives
+in `tools/test_guidance.py` as closed-loop tests, including a model that is wrong (hover thrust
+12 % off, drag 30 % off, delay 0.25 s). The real quad then showed what the model lacked; each of
+these was found in the simulator and fixed:
+
+1. **A visibility window.** The camera looks 30 deg above the nose, so a target below the horizon
+   is in the frame only while the nose is down. Braking for the ring tilted the nose up, the ring
+   dropped out of the bottom of the frame, the quad flew on level (4.6 m high in the model).
+2. **...but a window that blocks braking** left the horizontal speed too high, the path shallower
+   than the line of sight, and the quad arrived 5 m high. Slowing the *3D* speed along the line of
+   sight also slowed the descent. Fix: the vertical speed follows the horizontal one along the
+   line-of-sight slope (the larger of wanted and actual), so the path angle is right whatever the
+   speed; and the range-based slowing down fades out for a target below the horizon.
+3. **A bigger margin, and the box itself inside it** (22 deg plus the box's half height): the
+   real tracker's box *inflates* near the frame's bottom edge (twice its size within a third of a
+   second, the elevation 10-50 deg off) and a stale line of sight is worse than none.
+4. **Hover thrust in forward flight.** The quad needs ~20 % less than the hover thrust to hold
+   altitude at 11 m/s (body lift), and an integrator at 0.5 took 9 s to learn that: a steady
+   0.4 m/s vertical error, 1.5 m high at the ring. The vertical axis got its own gains
+   (kv 3.5, ki 2.0).
+5. **Commit for the real tracker.** Measured against the true geometry, the azimuth is good to
+   0.1-0.4 deg until ~12 m from the ring, then the box inflates and drifts (2, 3, 8, 15 deg off
+   inside the last 10 m). The commit used to start at 6 m / half the frame and froze one of those
+   readings: 2 m wide of the ring. It now starts when the box fills a fifth of the frame (about 12 m)
+   and lasts as long as the range there was needs. An innovation gate (6 deg plus 60 deg/s, 10
+   frames to believe a box that stays elsewhere) leaves out single glitch boxes. A target that
+   reaches the frame's edge close by, or vanishes close by, now commits instead of being "lost".
+
+### Results (Gazebo, final version)
+
+| | Perfect tracker | Real tracker (Vit+CSRT) |
+|---|---|---|
+| level with the ring | 0.08 m | 0.54 m |
+| 12 m off the axis, 12 m up | - | 0.38 m |
+| 10 m off, 3.5 m low | - | 0.74 m |
+| 25 m up | 0.01 m (9 m/s) | **5.3 m high, not through** (an earlier run of the same: 1.1 m) |
+| 40 m up | **0.04 m (17 m/s)**; the first version: 29.6 m | **2.6 m high** (through by 0.5 m) |
+| sliding sideways at 2.3 m/s at entry | 0.05 m | - |
+| manual-mode entry, pitch change within 0.5 s | 2.9 deg | 2.6 deg (before the previous fix: 19 deg) |
+| SB out and back in, same session | - | 0.26 m, second capture engages |
+
+The five hand-over scenarios (SB off, stick, target lost for good, mode changed from outside, SB on
+the ground) and the 1.5 s blind interval (lost, then pursuit resumes by itself, 0.02 m) pass on the
+new controller (run before the last two commit changes; the commit changes affect only `commit`
+and the glitch gate, and were not re-run for these).
+
+### What is still wrong
+
+- **The real tracker from a steep, high approach.** Two of three runs from 25-40 m up miss or only
+  just get through. The last trace (25 m, 5.3 m high): the box was 1.8x too big from 26 m out, so
+  the elevation was read 8 deg too shallow (-8.6 deg against -17.6 true), the commit at "a fifth of
+  the frame" froze that line, and the quad, braking in the commit, stalled 5 m above the ring
+  (0.14 m/s at the plane). With a perfect tracker none of it happens, which is the evidence it is
+  the tracker's box, not the control. Ideas, not done: do not brake in a commit of a steep target,
+  use the target's size (known for the ring) to correct the elevation, commit later from above
+  than from the side, or give the CV side a tighter box for such targets.
+- Only a static target was flown (the ring); the hangar the user tried was not flown in the
+  simulator. The user's own flight with the hangar is what started this.
+- ArduPilot still flies on the simulator's truth (`AHRS_EKF_TYPE 10`); the velocity the controller
+  uses would come from a GPS or an EKF on a real quad, with its own noise and delay.
+- The commit changes (earlier commit, innovation gate) were last verified with the real tracker on
+  three starts and with the perfect tracker on three; the event tests were not repeated after them.
+- 63 unit tests (10 closed-loop on the point-mass model) pass.
